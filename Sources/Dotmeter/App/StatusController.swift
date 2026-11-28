@@ -445,6 +445,8 @@ final class StatusController: NSObject, NSWindowDelegate {
         floating.state = FloatingMeterController.shared.isOn ? .on : .off
         floating.image = NSImage(systemSymbolName: "pip", accessibilityDescription: nil)
         menu.addItem(floating)
+        // The way back once the meter ignores the mouse and can no longer be right-clicked.
+        if let through = FloatingMeterController.shared.clickThroughItem() { menu.addItem(through) }
         menu.addItem(.separator())
 
         let heading = NSMenuItem(title: "Show in Menu Bar", action: nil, keyEquivalent: "")

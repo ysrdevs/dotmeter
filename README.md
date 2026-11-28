@@ -136,7 +136,7 @@ Wall (View › Wall, ⇧⌘F) turns a spare display into a wall of live dot-matr
   <img src="docs/wall.png" width="820" alt="The wall: nine live meters filling a screen">
 </p>
 
-The floating meter (⇧⌘M) is a small strip with processor, graphics, temperature and watts that stays above every window while a game or a render runs. Drag it anywhere; right-click it to choose figures, opacity or click-through. It cannot show frames per second, because macOS does not let one app read another's.
+The floating meter (⇧⌘M) is a small strip with processor, graphics, temperature and watts that stays above every window while a game or a render runs. Drag it anywhere; right-click it to choose figures, opacity or click-through, which is also in the menu of every menu bar item. It cannot show frames per second, because macOS does not let one app read another's.
 
 <p align="center">
   <img src="docs/floating-meter.png" width="295" alt="The floating meter on a dark and a light background">
