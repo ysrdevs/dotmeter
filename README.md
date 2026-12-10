@@ -122,7 +122,7 @@ The local AI models on this Mac: which are loaded in Ollama, LM Studio, llama.cp
 
 ### Macs
 
-Your other Macs running Dotmeter, side by side with this one: processor, graphics, memory, heat, power and network, the busiest app, disk, battery and uptime on each. Switch it on on both Macs and give them the same code. They find each other on the local network, and nothing can be read without the code. Readings are sent only while another Mac has the page open. It is off until you switch it on.
+Your other Macs running Dotmeter, side by side with this one: processor, graphics, memory, heat, power and network, the busiest app, disk, battery and uptime on each. Switch it on on both Macs and give them the same code. They find each other on the local network, and a Mac on another network, reached over Tailscale or a VPN, is added by its name or address. Nothing can be read without the code. Readings are sent only while another Mac has the page open. It is off until you switch it on.
 
 <p align="center">
   <img src="docs/macs.png" width="820" alt="Macs page">
@@ -220,7 +220,7 @@ Dotmeter reads your Mac locally. It only uses the network for these, and each ca
 - **External IP** is asked of `1.1.1.1` when the Network area or panel opens.
 - **Speed test** uses Apple's `networkQuality`, only when you press the button.
 - **Update check** asks `api.github.com` once a day which version is the newest. A new version is downloaded from GitHub only when you press Install.
-- **Macs**, if you switch it on, talks to your other Macs on the local network only, encrypted with the code you give them.
+- **Macs**, if you switch it on, talks to your other Macs on the local network, and to any you add by name or address, encrypted with the code you give them.
 - **Models** asks the model runners on this Mac itself, never another machine.
 
 There are no accounts, analytics or tracking.

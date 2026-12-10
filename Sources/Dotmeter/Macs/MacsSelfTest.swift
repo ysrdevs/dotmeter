@@ -24,7 +24,7 @@ extension DebugTools {
         func ms(_ seconds: Double?) -> String { seconds.map { "\(Int($0 * 1000)) ms" } ?? "never" }
 
         let defaults = UserDefaults.standard
-        let savedBefore = ["macsOn", "macsCode", "macsID"].map { defaults.object(forKey: $0).map { "\($0)" } ?? "unset" }
+        let savedBefore = ["macsOn", "macsCode", "macsID", "macsAddresses"].map { defaults.object(forKey: $0).map { "\($0)" } ?? "unset" }
 
         // MARK: The code
         let lookAlikes = Set("0O1IL2Z5S8B")
@@ -188,12 +188,13 @@ extension DebugTools {
 
         // MARK: Two whole models
         let timing = MacsTiming(heartbeat: 1, watcherTimeout: 4, quietAfterReadings: 2.5, quietFloor: 2, reconnect: 1, refusedRetry: 30, connectTimeout: 4, dropAfter: 7)
-        func model(on: Bool = true, code: String = right, listen: Bool, at fixed: UInt16 = 0, peers: [UInt16] = [], name: String, demo: Bool = false) -> MacsModel {
+        func model(on: Bool = true, code: String = right, listen: Bool, at fixed: UInt16 = 0, peers: [UInt16] = [], addresses: [String]? = nil, name: String, demo: Bool = false) -> MacsModel {
             var config = MacsConfig()
             config.on = on
             config.code = code
             config.loopback = listen ? fixed : nil
             config.peers = peers.map { ("127.0.0.1", $0) }
+            config.addresses = addresses
             config.demo = demo
             config.name = name
             config.trial = true
@@ -334,6 +335,93 @@ extension DebugTools {
         keyed.setOn(false)
         typist.setOn(false)
 
+        // MARK: A Mac added by name or address
+        let usual = MacsTransport.port
+        func parts(_ text: String) -> String? { MacsAddress(text).map { "\($0.host) \($0.port)" } }
+        check(parts("Studio") == "studio \(usual)" && parts(" studio.example.ts.net. ") == "studio.example.ts.net \(usual)" && parts("100.64.0.7") == "100.64.0.7 \(usual)",
+              "a name or an address is taken as typed, to be tried at the usual port (\(usual))")
+        check(parts("100.64.0.7:5000") == "100.64.0.7 5000" && parts("[fd7a::7]:5000") == "fd7a::7 5000" && parts("fd7a::7") == "fd7a::7 \(usual)" && MacsAddress("[FD7A::7]:5000")?.text == "[fd7a::7]:5000" && MacsAddress("studio:\(usual)")?.text == "studio",
+              "a port may follow it, an IPv6 address is read with or without one, and the usual port is not written out")
+        check(["", "two words", "http://studio", "studio:0", "studio:99999", "studio:", "[fd7a::7", "fd7a::zz", "-studio", "a..b", "user@studio"].allSatisfy { MacsAddress($0) == nil },
+              "what cannot be a name or an address is turned away")
+
+        let far = model(listen: true, name: "Far Mac")
+        let adder = model(listen: true, addresses: [], name: "Adder")
+        _ = await wait(3) { far.listeningPort != nil && adder.listeningPort != nil }
+        let farAt = "127.0.0.1:\(far.listeningPort ?? 0)"
+        let added = adder.addAddress(farAt)
+        try? await Task.sleep(for: .milliseconds(900))
+        check(added && adder.addresses.map(\.text) == [farAt] && adder.addressStates.isEmpty && far.watcherCount == 0 && adder.peers.isEmpty,
+              "a Mac added by address with the page off screen is kept and nothing is sent to it")
+        check(!adder.addAddress("not an address") && adder.addAddress(farAt.uppercased()) && adder.addresses.count == 1, "something that cannot be an address is turned away, and the same one twice is kept once")
+        let adderPage = UUID()
+        adder.pageAppeared(adderPage, activity: nil)
+        let reached = await wait(5) { adder.peers.first?.answering == true && adder.addressStates[farAt] == .reading("Far Mac") }
+        check(reached != nil && adder.peers.count == 1 && far.watcherCount == 1, "with the page on screen it is read, and its line says who answered (\(ms(reached)))")
+        // Bonjour shows nothing of a Mac on another network, and its list must not be what decides.
+        adder.listed([:])
+        try? await Task.sleep(for: .seconds(1.5))
+        check(adder.peers.first?.answering == true && adder.addressStates[farAt] == .reading("Far Mac"), "Bonjour having nobody in sight does not take it away")
+
+        // The three ways an address can fail to be another Mac with this code.
+        var otherLinks: [MacsLink] = []
+        let otherListener = MacsListener(code: wrong, place: .loopback(0))
+        var otherPort: UInt16 = 0
+        otherListener?.onState = { if case .ready(let got) = $0 { otherPort = got } }
+        otherListener?.onLink = { link in
+            otherLinks.append(link)
+            link.start()
+        }
+        otherListener?.start()
+        _ = await wait(3) { otherPort != 0 }
+        let otherAt = "127.0.0.1:\(otherPort)", nobodyAt = "127.0.0.1:1", ownAt = "127.0.0.1:\(adder.listeningPort ?? 0)"
+        adder.addAddress(otherAt)
+        adder.addAddress(nobodyAt)
+        adder.addAddress(ownAt)
+        let told = await wait(6) { adder.addressStates[otherAt] == .otherCode && adder.addressStates[nobodyAt] == .unreachable && adder.addressStates[ownAt] == .thisMac }
+        check(told != nil, "one with another code, one where nothing listens and this Mac's own each say so (\(adder.addresses.map { "\($0.text): \(adder.addressStates[$0.text].map { "\($0)" } ?? "nothing")" }.joined(separator: ", ")))")
+        check(adder.peers.count == 1 && adder.otherCodes == 0 && far.watcherCount == 1 && otherLinks.allSatisfy { !$0.ready },
+              "none of them is listed, the one with another code got no connection, and an address opened nothing the code did not")
+        try? await Task.sleep(for: .seconds(2.5))
+        check(adder.addressStates[nobodyAt] == .unreachable, "one that does not answer goes on saying so between tries")
+
+        // Taken away again.
+        if let address = MacsAddress(farAt) { adder.removeAddress(address) }
+        let leftAlone = await wait(4) { far.watcherCount == 0 }
+        check(adder.peers.isEmpty && adder.addressStates[farAt] == nil && leftAlone != nil, "removing it takes its card away and closes the connection (\(ms(leftAlone)))")
+        adder.pageDisappeared(adderPage)
+        check(adder.addressStates.isEmpty && adder.addresses.count == 3, "with the page gone nothing is tried, and the addresses are kept")
+        otherListener?.stop()
+        for link in otherLinks { link.close() }
+        adder.setOn(false)
+        far.setOn(false)
+
+        // The usual port in use by something else on this Mac.
+        let blocker = socket(AF_INET, SOCK_STREAM, 0)
+        var blocked = sockaddr_in()
+        blocked.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        blocked.sin_family = sa_family_t(AF_INET)
+        blocked.sin_addr.s_addr = inet_addr("127.0.0.1")
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let bound = withUnsafeMutablePointer(to: &blocked) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(blocker, $0, length) == 0 && Darwin.listen(blocker, 1) == 0 && getsockname(blocker, $0, &length) == 0 }
+        }
+        let takenPort = UInt16(bigEndian: blocked.sin_port)
+        if bound, takenPort != 0 {
+            let crowded = model(listen: true, at: takenPort, name: "Crowded Mac")
+            let moved = await wait(8) { crowded.listeningPort != nil }
+            check(moved != nil && crowded.listeningPort != takenPort && crowded.otherPort == crowded.listeningPort && crowded.problem == nil,
+                  "with its port taken by something else, a Mac listens on another (\(crowded.listeningPort ?? 0), not \(takenPort)) after \(ms(moved)) and knows to say which")
+            crowded.setOn(false)
+        } else {
+            check(false, "a port could be taken to test with")
+        }
+        close(blocker)
+        let roomy = model(listen: true, name: "Roomy Mac")
+        _ = await wait(3) { roomy.listeningPort != nil }
+        check(roomy.listeningPort != nil && roomy.otherPort == nil, "a Mac that got the port it asked for has nothing to say about ports")
+        roomy.setOn(false)
+
         // Off, and the demo.
         let off = model(on: false, listen: true, peers: [port], name: "Off")
         off.pageAppeared(UUID(), activity: nil)
@@ -346,7 +434,7 @@ extension DebugTools {
               "the demo lists \(demo.peers.map(\.hello.name).joined(separator: ", ")), one of them gone quiet, under a made-up code, and listens to nothing")
         demo.setOn(false)
 
-        let savedAfter = ["macsOn", "macsCode", "macsID"].map { defaults.object(forKey: $0).map { "\($0)" } ?? "unset" }
+        let savedAfter = ["macsOn", "macsCode", "macsID", "macsAddresses"].map { defaults.object(forKey: $0).map { "\($0)" } ?? "unset" }
         check(savedBefore == savedAfter, "nothing the app remembers was changed by any of this")
         print(failed == 0 ? "all \(passed) checks pass" : "\(failed) of \(passed + failed) FAILED")
     }

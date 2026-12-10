@@ -34,6 +34,9 @@ struct MacsConfig {
     var peers: [(host: String, port: UInt16)] = []
     /// `DOTMETER_MACS_DEMO=1`: made-up Macs, and nothing on the network at all.
     var demo = false
+    /// `DOTMETER_MACS_ADDRESS=127.0.0.1:<port>[,…]`: Macs added by name or address, in place of the saved ones.
+    /// A trial run never reads the saved ones, so a test copy cannot reach out to the user's real Macs.
+    var addresses: [String]?
     /// `DOTMETER_MACS_NAME=<name>`: what this Mac calls itself to the others, for this run.
     var name: String?
     var id: String?
@@ -42,7 +45,7 @@ struct MacsConfig {
 
     /// Bonjour is neither advertised nor browsed. True whenever a test names its own ports, so that nothing a
     /// test does can make macOS ask about the local network.
-    var offline: Bool { loopback != nil || !peers.isEmpty || demo }
+    var offline: Bool { loopback != nil || !peers.isEmpty || demo || addresses != nil }
 
     static func fromEnvironment(_ env: [String: String] = ProcessInfo.processInfo.environment) -> MacsConfig {
         var config = MacsConfig()
@@ -55,6 +58,7 @@ struct MacsConfig {
             return (String(parts[0]), port)
         }
         config.demo = env["DOTMETER_MACS_DEMO"] == "1"
+        config.addresses = env["DOTMETER_MACS_ADDRESS"].map { $0.split(separator: ",").map(String.init) }
         config.name = env["DOTMETER_MACS_NAME"]
         config.trial = env.keys.contains { $0.hasPrefix("DOTMETER_MACS") }
         return config
@@ -95,11 +99,11 @@ final class MacPeer: Identifiable {
     }
 }
 
-/// The user's other Macs, found on the local network, and this Mac shown to them.
+/// The user's other Macs, found on the local network or added by name or address, and this Mac shown to them.
 ///
 /// Off until the user switches it on. Then this Mac listens, advertised over Bonjour, and that is all it does
 /// until another Mac connects: readings are sent only down open connections, and this Mac looks for the others
-/// and connects to them only while its Macs page is on screen.
+/// and connects to them, the ones added by address included, only while its Macs page is on screen.
 @MainActor
 @Observable
 final class MacsModel {
@@ -122,6 +126,12 @@ final class MacsModel {
     private(set) var watcherCount = 0
     /// The page is on screen and the others are being looked for.
     private(set) var watching = false
+    /// Macs added by name or address, in the order they were added: the ones Bonjour cannot show.
+    private(set) var addresses: [MacsAddress]
+    /// How each of those stands, by its text. Empty while no page is on screen: nothing is tried then.
+    private(set) var addressStates: [String: MacsAddressState] = [:]
+    /// The port this Mac listens on, when something else had the usual one.
+    private(set) var otherPort: UInt16?
 
     @ObservationIgnored let config: MacsConfig
     @ObservationIgnored private let defaults = UserDefaults.standard
@@ -135,6 +145,8 @@ final class MacsModel {
     @ObservationIgnored private var arriving: [MacsLink] = []
     @ObservationIgnored private var lastSent: Date?
     @ObservationIgnored private var listenTries = 0
+    /// The usual port stayed taken, so any free one is used.
+    @ObservationIgnored private var anyPort = false
     /// The port the listener got. For tests.
     @ObservationIgnored private(set) var listeningPort: UInt16?
     /// How many readings have gone out. For tests.
@@ -155,6 +167,10 @@ final class MacsModel {
         var link: MacsLink?
         var lastTry = Date.distantPast
         var listed = true
+        /// Added by name or address: it stays whatever Bonjour shows.
+        var manual = false
+        /// Tries in a row that never opened. A Mac added by address may be away for days, so each one waits longer.
+        var misses = 0
     }
 
     @ObservationIgnored private var targets: [String: Target] = [:]
@@ -181,6 +197,7 @@ final class MacsModel {
         // Two test copies on one Mac share the saved id and would each take the other for itself, so a trial
         // run gets an id of its own.
         id = config.id ?? (config.trial ? MacsIdentity.newID() : defaults.string(forKey: "macsID") ?? "")
+        addresses = (config.addresses ?? (config.trial ? [] : defaults.stringArray(forKey: "macsAddresses") ?? [])).compactMap(MacsAddress.init)
         if isOn { prepare() }
     }
 
@@ -246,6 +263,7 @@ final class MacsModel {
             endWatching(forget: true)
             blocked = false
             problem = nil
+            anyPort = false
         }
         reconcile()
     }
@@ -278,13 +296,17 @@ final class MacsModel {
     private func beginListening() {
         guard isOn, listener == nil, monitor != nil, !config.demo else { return }
         let place: MacsListener.Place
+        // The port asked for, or 0 for whichever is free.
+        let wanted: UInt16
         if let port = config.loopback {
-            place = .loopback(port)
+            wanted = anyPort ? 0 : port
+            place = .loopback(wanted)
         } else if config.offline {
             // Told to connect straight to a peer and given no port of its own: this run only watches.
             return
         } else {
-            place = .network(service: serviceName)
+            wanted = anyPort ? 0 : MacsTransport.port
+            place = .network(service: serviceName, port: anyPort ? nil : wanted)
         }
         guard let listener = MacsListener(code: code, place: place) else {
             problem = "This Mac could not start listening for the others."
@@ -296,27 +318,32 @@ final class MacsModel {
             switch state {
             case .ready(let port):
                 self.listeningPort = port
+                self.otherPort = self.anyPort ? port : nil
                 self.problem = nil
                 self.listenTries = 0
-                self.log("listening on port \(port)\(place == .loopback(self.config.loopback ?? 0) ? ", this Mac only, not advertised" : ", advertised as \(self.serviceName)")")
-                if case .network = place { self.blocked = false }
+                if case .network = place {
+                    self.blocked = false
+                    self.log("listening on port \(port), advertised as \(self.serviceName)")
+                } else {
+                    self.log("listening on port \(port), this Mac only, not advertised")
+                }
             case .blocked:
                 self.blocked = true
                 self.log("listener blocked: macOS is not allowing the local network")
+            case .taken:
+                self.log("listener failed: port \(wanted) is in use")
+                // The first failures after a change of code are the old listener still letting go of the port.
+                // One that stays taken belongs to something else on this Mac: take any free port instead, which
+                // Bonjour announces as before, and say on the page which one it is.
+                let giveUp = self.listenTries >= 2 && wanted != 0
+                if giveUp { self.anyPort = true }
+                self.listenAgain(soon: giveUp)
             case .failed(let why):
                 self.log("listener failed: \(why)")
                 // Said on the page only once it has failed a few times running: the first failure after a
                 // change of code is the old listener still letting go.
                 if self.listenTries >= 2 { self.problem = "This Mac could not start listening for the others (\(why))." }
-                // A listener that has failed stays failed. Put it away and try a new one: soon the first time
-                // (a port just given up takes a moment to come free), then less and less often.
-                self.endListening()
-                let wait = min(15, 0.5 * pow(2, Double(self.listenTries)))
-                self.listenTries += 1
-                Task { [weak self] in
-                    try? await Task.sleep(for: .seconds(wait))
-                    self?.beginListening()
-                }
+                self.listenAgain(soon: false)
             case .starting:
                 break
             }
@@ -325,10 +352,23 @@ final class MacsModel {
         listener.start()
     }
 
+    /// A listener that has failed stays failed. Put it away and try a new one: soon the first time (a port just
+    /// given up takes a moment to come free), then less and less often.
+    private func listenAgain(soon: Bool) {
+        endListening()
+        let wait = soon ? 0.1 : min(15, 0.5 * pow(2, Double(listenTries)))
+        listenTries += 1
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(wait))
+            self?.beginListening()
+        }
+    }
+
     private func endListening() {
         listener?.stop()
         listener = nil
         listeningPort = nil
+        if otherPort != nil { otherPort = nil }
         for link in watchers + arriving { link.onEnd = nil; link.close() }
         watchers = []
         arriving = []
@@ -438,17 +478,20 @@ final class MacsModel {
             let demo = MacsDemo()
             self.demo = demo
             peers = demo.peers(at: now)
-        } else if !config.peers.isEmpty {
+        } else {
             for peer in config.peers {
                 guard let port = NWEndpoint.Port(rawValue: peer.port) else { continue }
                 targets["\(peer.host):\(peer.port)"] = Target(endpoint: .hostPort(host: NWEndpoint.Host(peer.host), port: port))
             }
-        } else if !config.offline {
-            let browser = MacsBrowser()
-            browser.onResults = { [weak self] found in self?.listed(found) }
-            browser.onBlocked = { [weak self] blocked in self?.blocked = blocked }
-            self.browser = browser
-            browser.start()
+            // The Macs added by name or address are tried from here on, and at no other time.
+            for address in addresses { targets[Self.key(address)] = Target(endpoint: address.endpoint, manual: true) }
+            if !config.offline {
+                let browser = MacsBrowser()
+                browser.onResults = { [weak self] found in self?.listed(found) }
+                browser.onBlocked = { [weak self] blocked in self?.blocked = blocked }
+                self.browser = browser
+                browser.start()
+            }
         }
         // Which app is busiest comes from the process list, which is read every ten seconds on this page and
         // names nobody on its first pass (load is a difference between two). If it has no answer yet, ask once.
@@ -488,8 +531,8 @@ final class MacsModel {
         count()
     }
 
-    /// What Bonjour has in sight now.
-    private func listed(_ found: [String: NWEndpoint]) {
+    /// What Bonjour has in sight now. Open to the self-test, which has no Bonjour to say it.
+    func listed(_ found: [String: NWEndpoint]) {
         for (name, endpoint) in found where name != serviceName {
             if targets[name] == nil {
                 targets[name] = Target(endpoint: endpoint)
@@ -498,7 +541,7 @@ final class MacsModel {
                 targets[name]?.listed = true
             }
         }
-        for name in targets.keys where found[name] == nil {
+        for name in targets.keys where found[name] == nil && targets[name]?.manual != true {
             // An advertisement that has gone with nothing open to it is forgotten. One with a connection still
             // open stays until that ends: a Mac can go on answering for a moment after it stops advertising.
             if targets[name]?.link == nil { targets[name] = nil } else { targets[name]?.listed = false }
@@ -522,7 +565,9 @@ final class MacsModel {
             let waited = now.timeIntervalSince(target.lastTry)
             switch target.state {
             case .idle:
-                if !target.listed { targets[key] = nil } else if waited >= timing.reconnect { connect(key) }
+                // Each try that never opened doubles the wait for a Mac added by address, up to half a minute.
+                let pause = target.manual ? min(timing.refusedRetry, timing.reconnect * pow(2, Double(min(target.misses, 4)))) : timing.reconnect
+                if !target.listed { targets[key] = nil } else if waited >= pause { connect(key) }
             case .refused:
                 if waited >= timing.refusedRetry { connect(key) }
             case .duplicate(let peer):
@@ -574,6 +619,7 @@ final class MacsModel {
         link.onReady = { [weak self, weak link] in
             guard let self, let link, self.targets[key]?.link === link else { return }
             self.targets[key]?.state = .connected(nil)
+            self.targets[key]?.misses = 0
             link.send(.hello(self.hello))
             self.count()
         }
@@ -585,6 +631,7 @@ final class MacsModel {
             guard let self, let link, self.targets[key]?.link === link else { return }
             self.targets[key]?.link = nil
             self.targets[key]?.lastTry = Date()
+            if !link.ready { self.targets[key]?.misses += 1 }
             self.log("\(key): \(end)\(link.lastError.map { " (\($0))" } ?? "")")
             switch self.targets[key]?.state {
             case .own, .duplicate: break
@@ -642,8 +689,58 @@ final class MacsModel {
         let answering = peers.filter(\.answering).count
         let value = watching && answering > 0 ? "\(answering) \(answering == 1 ? "Mac" : "Macs")" : ""
         if sidebarValue != value { sidebarValue = value }
-        let refused = targets.values.filter { $0.state == .refused }.count
+        // A Mac added by address says "another code" on its own line, so the notice counts only the found ones.
+        let refused = targets.values.filter { $0.state == .refused && !$0.manual }.count
         if otherCodes != refused { otherCodes = refused }
+        var states: [String: MacsAddressState] = [:]
+        if watching {
+            for address in addresses {
+                guard let target = targets[Self.key(address)] else { continue }
+                func name(_ id: String?) -> String? { id.flatMap { id in peers.first { $0.id == id }?.hello.name } }
+                switch target.state {
+                case .idle: states[address.text] = target.lastTry == .distantPast ? .connecting : .unreachable
+                // Trying again after a miss still reads as not answering, so the line does not flicker.
+                case .connecting: states[address.text] = target.misses > 0 ? .unreachable : .connecting
+                case .connected(let id): states[address.text] = name(id).map(MacsAddressState.reading) ?? .connecting
+                case .duplicate(let id): states[address.text] = name(id).map(MacsAddressState.reading) ?? .connecting
+                case .refused: states[address.text] = .otherCode
+                case .own: states[address.text] = .thisMac
+                }
+            }
+        }
+        if addressStates != states { addressStates = states }
+    }
+
+    // MARK: Macs added by name or address
+
+    private static func key(_ address: MacsAddress) -> String { "@" + address.text }
+
+    /// Takes a name or address typed on the page. False when it cannot be one. It is tried at once if the page
+    /// is on screen, with the same code as any other Mac: an address opens nothing by itself.
+    @discardableResult
+    func addAddress(_ text: String) -> Bool {
+        guard !config.demo, let address = MacsAddress(text) else { return false }
+        guard !addresses.contains(address) else { return true }
+        addresses.append(address)
+        save { $0.set(addresses.map(\.text), forKey: "macsAddresses") }
+        if watching {
+            targets[Self.key(address)] = Target(endpoint: address.endpoint, manual: true)
+            tick()
+        }
+        return true
+    }
+
+    func removeAddress(_ address: MacsAddress) {
+        guard let index = addresses.firstIndex(of: address) else { return }
+        addresses.remove(at: index)
+        save { $0.set(addresses.map(\.text), forKey: "macsAddresses") }
+        if let target = targets.removeValue(forKey: Self.key(address)), let link = target.link {
+            // Its card goes with it, unless the same Mac is also in sight another way and comes back by itself.
+            peers.removeAll { $0.link === link }
+            link.onEnd = nil
+            link.close()
+        }
+        count()
     }
 
     /// The other Macs' figures in words, for Explain.
@@ -665,6 +762,6 @@ final class MacsModel {
             if !r.apps.isEmpty { parts.append("busiest apps: " + r.apps.map { "\($0.name) \(Format.cpu($0.cpu))" }.joined(separator: ", ")) }
             return "\(peer.hello.name) (\(peer.hello.model), \(peer.hello.chip))\(peer.answering ? "" : ", not answering, \(peer.seen)"): " + parts.joined(separator: "; ")
         }
-        return lines.isEmpty ? nil : "The user's other Macs on this network, as each last reported:\n" + lines.joined(separator: "\n")
+        return lines.isEmpty ? nil : "The user's other Macs, as each last reported:\n" + lines.joined(separator: "\n")
     }
 }

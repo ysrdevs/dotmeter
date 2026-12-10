@@ -8,6 +8,9 @@ import Security
 /// the two keys are the same, so a Mac with another code (or none) never gets as far as a first message.
 enum MacsTransport {
     static let serviceType = "_dotmeter._tcp"
+    /// The port every Mac listens on unless something else on it has the port already. A Mac found by Bonjour
+    /// says its own port; one added by name or address, which Bonjour cannot show, is tried here.
+    static let port: UInt16 = 47368
 
     static func parameters(code: String) -> NWParameters {
         let tls = NWProtocolTLS.Options()
@@ -170,8 +173,8 @@ final class MacsListener {
         /// On this Mac only, at that port (0 takes any free one), and not advertised. For tests: nothing leaves
         /// the Mac, so macOS has nothing to ask about.
         case loopback(UInt16)
-        /// On the network, advertised to the other Macs under that name.
-        case network(service: String)
+        /// On the network, advertised to the other Macs under that name, at that port (nil takes any free one).
+        case network(service: String, port: UInt16?)
     }
 
     enum State: Equatable {
@@ -179,6 +182,8 @@ final class MacsListener {
         case ready(port: UInt16)
         /// macOS is not letting the app use the local network.
         case blocked
+        /// Something else on this Mac is listening on the port asked for.
+        case taken
         case failed(String)
     }
 
@@ -197,8 +202,8 @@ final class MacsListener {
                 parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: NWEndpoint.Port(rawValue: port) ?? .any)
                 parameters.acceptLocalOnly = true
                 listener = try NWListener(using: parameters)
-            case .network(let service):
-                listener = try NWListener(using: parameters)
+            case .network(let service, let port):
+                listener = try NWListener(using: parameters, on: port.flatMap(NWEndpoint.Port.init(rawValue:)) ?? .any)
                 listener.service = NWListener.Service(name: service, type: MacsTransport.serviceType)
             }
         } catch {
@@ -228,7 +233,14 @@ final class MacsListener {
     private func changed(to new: NWListener.State) {
         switch new {
         case .ready: state = .ready(port: listener.port?.rawValue ?? 0)
-        case .waiting(let error), .failed(let error): state = MacsBrowser.isPolicy(error) ? .blocked : .failed("\(error)")
+        case .waiting(let error), .failed(let error):
+            if MacsBrowser.isPolicy(error) {
+                state = .blocked
+            } else if case .posix(.EADDRINUSE) = error {
+                state = .taken
+            } else {
+                state = .failed("\(error)")
+            }
         default: return
         }
         onState?(state)

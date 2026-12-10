@@ -233,7 +233,8 @@ struct WeekCardSpec {
             list.append(Figure(id: "hottest", label: "Hottest", value: Format.temperature(hottest.value), detail: Self.stamp("EEE HH:mm", hottest.at, input.calendar), rgb: heatColor(hottest.value)))
         }
         if let busiest = week.busiest {
-            list.append(Figure(id: "busiest", label: "Busiest hour", value: Format.percent(busiest.value), detail: Self.stamp("EEE HH:mm", busiest.at, input.calendar), rgb: PX.blue))
+            // The label asks for an hour, so the hour is the figure and how busy it was goes under it.
+            list.append(Figure(id: "busiest", label: "Busiest hour", value: Self.stamp("EEE HH:mm", busiest.at, input.calendar), detail: Format.percent(busiest.value), rgb: PX.blue))
         }
         if week.wattHours > 0 {
             let energy = Self.energy(week.wattHours)

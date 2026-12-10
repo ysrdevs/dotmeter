@@ -15,6 +15,7 @@ struct MacsPage: View {
                 MacsCodeCard(width: gridWidth)
                 MacsNotices(width: gridWidth)
                 MacsGrid(columns: columns)
+                MacsAddressCard(width: gridWidth)
             } else {
                 MacsOffCard(width: gridWidth)
             }
@@ -37,7 +38,9 @@ struct MacsPage: View {
     private var subtitle: String {
         guard macs.isOn else { return "Off" }
         let others = macs.peers.count
-        var parts = [others == 0 ? "Looking for your other Macs on this network" : "This Mac and \(others) \(others == 1 ? "other" : "others") on this network"]
+        // With a Mac added by address, the others are not all on this network.
+        let near = macs.addresses.isEmpty ? " on this network" : ""
+        var parts = [others == 0 ? "Looking for your other Macs\(near)" : "This Mac and \(others) \(others == 1 ? "other" : "others")\(near)"]
         if macs.watcherCount > 0 { parts.append("\(macs.watcherCount) \(macs.watcherCount == 1 ? "Mac is" : "Macs are") reading this one") }
         return parts.joined(separator: " · ")
     }
@@ -244,6 +247,135 @@ private struct MacsNotices: View {
         .padding(.horizontal, PX.inset)
         .frame(width: width, height: 48, alignment: .leading)
         .pxCard()
+    }
+}
+
+// MARK: - Macs on another network
+
+/// The Macs that cannot be found by looking: a field that takes a name or an address, and a line for each one
+/// added. An address only says where to try. The code decides what is read, as it does for a Mac that was found.
+private struct MacsAddressCard: View {
+    var width: CGFloat
+    @Environment(MacsModel.self) private var macs
+    @State private var draft = ""
+    @State private var rejected = false
+    @FocusState private var typing: Bool
+
+    var body: some View {
+        let wide = width > 700
+        VStack(alignment: .leading, spacing: 0) {
+            Group {
+                if wide {
+                    HStack(spacing: 12) {
+                        title
+                        Spacer(minLength: 12)
+                        entry
+                    }
+                } else {
+                    VStack(alignment: .leading, spacing: 11) {
+                        title
+                        entry
+                    }
+                }
+            }
+            .frame(height: wide ? 62 : 104)
+            if !macs.addresses.isEmpty || macs.otherPort != nil {
+                PXDivider().padding(.horizontal, -PX.inset)
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(macs.addresses) { row($0) }
+                    if let port = macs.otherPort { ownPort(port) }
+                }
+                .padding(.vertical, 7)
+            }
+        }
+        .padding(.horizontal, PX.inset)
+        .frame(width: width, alignment: .leading)
+        .pxCard()
+    }
+
+    private var title: some View {
+        HStack(spacing: 10) {
+            MeterIconView(icon: .symbol("network"), rgb: AppSection.macs.rgb, size: 13)
+            Text("On another network")
+                .font(PX.font(13, .medium))
+                .tracking(PX.tracking(13))
+                .foregroundStyle(PX.text)
+            Text("A Mac reached over Tailscale or a VPN")
+                .font(PX.font(12.5))
+                .foregroundStyle(PX.secondary)
+                .lineLimit(1)
+        }
+        .help("Macs on another network cannot be found by looking. Add one by its name or address there. It needs the same code.")
+    }
+
+    private var entry: some View {
+        let typed = MacsAddress(draft)
+        return HStack(spacing: 8) {
+            TextField("", text: $draft, prompt: Text("Its name or address").foregroundStyle(PX.tertiary))
+                .textFieldStyle(.plain)
+                .font(draft.isEmpty ? PX.font(12.5) : PX.mono(12.5))
+                .foregroundStyle(PX.text)
+                .focused($typing)
+                .autocorrectionDisabled()
+                .onSubmit(add)
+                .onChange(of: draft) { _, _ in rejected = false }
+                .padding(.horizontal, 10)
+                .frame(width: 248, height: 28)
+                .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(PX.button))
+                .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(rejected ? PX.red.color(0.8) : (typing ? AppSection.macs.rgb.color(0.6) : Color.clear), lineWidth: 1))
+                .help(rejected ? "A name such as studio, or an address such as 100.64.0.7." : "The other Mac's name or address on that network.")
+            PXButton(title: "Add", symbol: nil, enabled: typed.map { !macs.addresses.contains($0) } ?? false, height: 28, action: add)
+        }
+    }
+
+    private func add() {
+        guard !draft.trimmingCharacters(in: .whitespaces).isEmpty else { return }
+        if macs.addAddress(draft) {
+            draft = ""
+            typing = false
+        } else {
+            rejected = true
+        }
+    }
+
+    private func row(_ address: MacsAddress) -> some View {
+        let state = macs.addressStates[address.text]
+        return HStack(spacing: 8) {
+            Text(address.text)
+                .font(PX.mono(12))
+                .foregroundStyle(PX.label)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Spacer(minLength: 8)
+            Text(Self.words(state))
+                .font(PX.font(12))
+                .foregroundStyle(state == .otherCode ? PX.orange.color() : PX.secondary)
+                .lineLimit(1)
+            PXButton(title: "", symbol: "xmark", style: .ghost, height: 22) { macs.removeAddress(address) }
+                .help("Remove this Mac")
+        }
+        .frame(height: 27)
+    }
+
+    private static func words(_ state: MacsAddressState?) -> String {
+        switch state {
+        case .connecting: return "connecting"
+        case .reading(let name): return name
+        case .unreachable: return "not answering"
+        case .otherCode: return "has another code"
+        case .thisMac: return "this Mac"
+        case nil: return ""
+        }
+    }
+
+    /// Only when something else on this Mac had the usual port: what another Mac has to type to reach this one.
+    private func ownPort(_ port: UInt16) -> some View {
+        let line = "Port \(MacsTransport.port) is in use on this Mac, so it listens on \(port). To add this Mac on another, put :\(port) after its address."
+        return Text(verbatim: line)
+            .font(PX.font(12))
+            .foregroundStyle(PX.tertiary)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.vertical, 5)
     }
 }
 
@@ -560,7 +692,7 @@ struct MacsSettingsSection: View {
         } header: {
             Text("Macs")
         } footer: {
-            Text("Your other Macs running \(App.name) on this network appear on the Macs page, and this Mac on theirs. Macs with the same code can read each other's figures; nothing can be read without it. Readings are sent only while another Mac has its Macs page open, and this Mac looks for the others only while its own is.")
+            Text("Your other Macs running \(App.name) on this network appear on the Macs page, and this Mac on theirs. A Mac on another network, reached over Tailscale or a VPN, is added there by its name or address. Macs with the same code can read each other's figures; nothing can be read without it. Readings are sent only while another Mac has its Macs page open, and this Mac looks for the others only while its own is.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.leading)

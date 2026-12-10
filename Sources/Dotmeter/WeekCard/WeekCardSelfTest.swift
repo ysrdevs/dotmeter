@@ -87,7 +87,7 @@ extension DebugTools {
         check(spec.dayNames == ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"], "seven days, Sunday first")
         check(spec.figures.count == 6, "six figures (got \(spec.figures.map(\.id).joined(separator: ", ")))")
         check(says(spec, "hottest", "97°", "", "Thu 14:32"), "hottest reads 97°, Thu 14:32")
-        check(says(spec, "busiest", "75%", "", "Tue 15:00"), "busiest hour reads 75%, Tue 15:00")
+        check(says(spec, "busiest", "Tue 15:00", "", "75%"), "busiest hour reads Tue 15:00, with 75% under it")
         check(says(spec, "energy", "300", "Wh", "average 75 W"), "energy reads 300 Wh, average 75 W")
         check(says(spec, "cost", "$0.06", "", "at $0.20 per kWh"), "cost reads $0.06 at $0.20 per kWh")
         check(says(spec, "data", "7.9", "GB", "↓7.2 GB ↑720 MB"), "data moved reads 7.9 GB (got \(figure("data", in: spec).map { "\($0.value) \($0.unit), \($0.detail)" } ?? "none"))")

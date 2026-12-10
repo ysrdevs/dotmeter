@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import Network
 import SystemConfiguration
 
 /// What one Mac tells another about itself, once, when a connection opens.
@@ -240,6 +241,71 @@ enum MacsCode {
         )
         return derived.withUnsafeBytes { Data($0) }
     }
+}
+
+/// A Mac given by name or address: one Bonjour cannot show, because it is on another network and reached over a
+/// VPN such as Tailscale. It is trusted no further than one that was found: without the code it reads nothing.
+struct MacsAddress: Equatable, Hashable, Identifiable {
+    /// A name ("studio", "studio.example.ts.net") or an address ("100.64.0.7", "fd7a::7"), in lower case.
+    var host: String
+    var port: UInt16
+
+    var id: String { text }
+
+    /// As it is shown and saved: with its port only when that is not the usual one.
+    var text: String {
+        if port == MacsTransport.port { return host }
+        return host.contains(":") ? "[\(host)]:\(port)" : "\(host):\(port)"
+    }
+
+    /// What was typed, or nil when it cannot be a name or an address. A port may follow a colon; an IPv6
+    /// address with a port goes in square brackets.
+    init?(_ typed: String) {
+        var text = typed.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var port = MacsTransport.port
+        func given(_ digits: Substring) -> UInt16? { UInt16(digits).flatMap { $0 > 0 ? $0 : nil } }
+        if text.hasPrefix("[") {
+            guard let close = text.firstIndex(of: "]") else { return nil }
+            let rest = text[text.index(after: close)...]
+            if !rest.isEmpty {
+                guard rest.hasPrefix(":"), let number = given(rest.dropFirst()) else { return nil }
+                port = number
+            }
+            text = String(text[text.index(after: text.startIndex)..<close])
+            guard IPv6Address(text) != nil else { return nil }
+        } else if text.filter({ $0 == ":" }).count > 1 {
+            guard IPv6Address(text) != nil else { return nil }
+        } else {
+            if let colon = text.firstIndex(of: ":") {
+                guard let number = given(text[text.index(after: colon)...]) else { return nil }
+                port = number
+                text = String(text[..<colon])
+            }
+            if text.hasSuffix(".") { text.removeLast() }
+            let allowed = Set("abcdefghijklmnopqrstuvwxyz0123456789.-_")
+            guard !text.isEmpty, text.count <= 253, text.allSatisfy(allowed.contains),
+                  !text.hasPrefix("."), !text.hasPrefix("-"), !text.contains("..") else { return nil }
+        }
+        host = text
+        self.port = port
+    }
+
+    var endpoint: NWEndpoint {
+        .hostPort(host: NWEndpoint.Host(host), port: NWEndpoint.Port(rawValue: port) ?? .any)
+    }
+}
+
+/// How a Mac added by name or address stands, for the line beside it.
+enum MacsAddressState: Equatable {
+    case connecting
+    /// It answered: the name it gave.
+    case reading(String)
+    /// Nothing answers there.
+    case unreachable
+    /// It holds another code.
+    case otherCode
+    /// The address is this Mac's own.
+    case thisMac
 }
 
 /// What this Mac says about itself.
