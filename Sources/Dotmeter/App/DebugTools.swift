@@ -324,7 +324,8 @@ enum DebugTools {
             setenv("DOTMETER_TIMELINE_PATH", path.path, 1)
             let store = TimelineStore()
             let center = AlertCenter.forTesting(store: store)
-            await models.monitor.refreshNow()
+            // The monitor is already taking its first reading; wait for it, and then take a second.
+            for _ in 0..<50 where models.monitor.latest == nil { try? await Task.sleep(for: .milliseconds(100)) }
             try? await Task.sleep(for: .seconds(1))
             await models.monitor.refreshNow()
             guard var base = models.monitor.latest else { print("no reading"); return }
@@ -451,6 +452,8 @@ enum DebugTools {
             await watchSelfTest(models: models)
         case "health":
             await healthSelfTest(models: models)
+        case "launch":
+            await launchSelfTest()
         default:
             print("unknown self-test: \(name)")
         }
@@ -741,6 +744,7 @@ enum DebugTools {
     static func helperState() async {
         setvbuf(stdout, nil, _IONBF, 0)
         let helper = UninstallHelper()
+        helper.refresh()
         print("macOS reports: \(helper.state)")
         let version = await helper.version()
         print("helper answers: \(version.map { "yes, version \($0) (this copy carries \(HelperInfo.version))" } ?? "no")")
@@ -752,6 +756,7 @@ enum DebugTools {
     static func helperOff() async {
         setvbuf(stdout, nil, _IONBF, 0)
         let helper = UninstallHelper()
+        helper.refresh()
         print("before: \(helper.state)")
         await helper.turnOff()
         print("after: \(helper.state)")
@@ -765,6 +770,7 @@ enum DebugTools {
         // Written to a file when launched through LaunchServices, so do not hold lines back.
         setvbuf(stdout, nil, _IONBF, 0)
         let helper = UninstallHelper()
+        helper.refresh()
         print("macOS reports: \(helper.state)")
 
         // Things it must refuse. None of these exist, so a wrong answer could not cost anything either.
