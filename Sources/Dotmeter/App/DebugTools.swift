@@ -424,6 +424,8 @@ enum DebugTools {
             }
             print(failed == 0 ? "all checks pass" : "\(failed) FAILED")
             try? FileManager.default.removeItem(at: path)
+        case "timeline":
+            await timelineSelfTest(models: models)
         case "usb":
             usbSelfTest()
         case "openai":

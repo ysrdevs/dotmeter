@@ -1,8 +1,8 @@
 import Foundation
 
-/// The week the app has recorded, read from its file and never written. The app owns the file and saves it every
-/// five minutes and when it quits, so what is read here can be that far behind. Nothing is created, trimmed or
-/// brought up to date: a command asked about the past must leave the past alone.
+/// The week the app has recorded, read from its file and the small one beside it and never written. The app owns both
+/// and saves every five minutes and when it quits, so what is read here can be that far behind. Nothing is created,
+/// trimmed or brought up to date: a command asked about the past must leave the past alone.
 struct RecordedWeek {
     var minutes: [TimelineMinute] = []
     var events: [TimelineEvent] = []
@@ -25,6 +25,7 @@ struct RecordedWeek {
         var recordingSince: Date?
         var minutes: [TimelineMinute]?
         var events: [Lenient<TimelineEvent>]?
+        var stamp: String?
     }
 
     private struct Lenient<Value: Decodable>: Decodable {
@@ -38,9 +39,17 @@ struct RecordedWeek {
             let made = TimelineDemo.make()
             return RecordedWeek(minutes: made.minutes, events: made.events, recordingSince: made.minutes.first?.date, lastMinute: made.minutes.last?.date, found: true)
         }
-        guard let url, let data = try? Data(contentsOf: url), let file = try? JSONDecoder().decode(File.self, from: data) else { return RecordedWeek() }
-        let minutes = file.minutes ?? []
-        return RecordedWeek(minutes: minutes, events: (file.events ?? []).compactMap(\.value), recordingSince: file.recordingSince, lastMinute: minutes.last?.date, found: true)
+        // The small file first: if the app writes a new whole one in between, that holds what was in it.
+        func read(_ url: URL) -> File? { (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode(File.self, from: $0) } }
+        guard let url else { return RecordedWeek() }
+        let recent = read(TimelineDisk.recent(beside: url))
+        guard let file = read(url) else { return RecordedWeek() }
+        var minutes = file.minutes ?? [], events = file.events ?? []
+        if let recent, let stamp = file.stamp, recent.stamp == stamp {
+            minutes = (minutes + (recent.minutes ?? [])).suffix(TimelineStore.keepMinutes)
+            events = recent.events ?? []
+        }
+        return RecordedWeek(minutes: minutes, events: events.compactMap(\.value), recordingSince: file.recordingSince, lastMinute: minutes.last?.date, found: true)
     }
 
     // MARK: A stretch of it

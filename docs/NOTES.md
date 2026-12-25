@@ -124,7 +124,7 @@ The app's own program is the command: `Dotmeter status`, `cpu`, `graphics`, `mem
 
 Readings come from `Collectors`. Load, traffic and each app's share are differences, so a command takes two readings 0.8 s apart: the process sampler ignores anything under 0.75 s and would return zeros. `storage`, `usb` and `timeline` read no sensor and return at once. A cold `status` takes about 1.05 s. The command leaves its own process out of the app lists.
 
-`--json` and the server share one set of shapes, written by a small JSON writer of our own (`CommandJSON.swift`) so keys keep their order and figures keep fixed digits on every macOS. Units are in the key names; a key is absent where the Mac does not report the figure. Addresses, the Wi-Fi name, the router, DNS servers and search domains appear only with `--addresses`, and never from the server. The external address is never printed. `timeline` decodes the app's file read-only, skips events of a kind it does not know, and honours `DOTMETER_TIMELINE_PATH`.
+`--json` and the server share one set of shapes, written by a small JSON writer of our own (`CommandJSON.swift`) so keys keep their order and figures keep fixed digits on every macOS. Units are in the key names; a key is absent where the Mac does not report the figure. Addresses, the Wi-Fi name, the router, DNS servers and search domains appear only with `--addresses`, and never from the server. The external address is never printed. `timeline` decodes the app's two files read-only, skips events of a kind it does not know, and honours `DOTMETER_TIMELINE_PATH`.
 
 `Dotmeter mcp` speaks the Model Context Protocol on standard input and output, one JSON-RPC message a line. It implements revision 2026-07-28 (no handshake: `server/discover`, the version in each request's `_meta`) and the handshake revisions 2025-11-25 back to 2024-11-05 (`initialize`, `ping`). Eleven read-only tools; an unknown tool is error -32602, a bad argument is an `isError` result the model can read. The real standard output is set aside for protocol messages and anything else that prints goes to standard error. The server keeps its collectors: calls within 0.3 s share a reading, a call within 5 s is the difference since the last, and a call after a longer pause waits 0.8 s again. Idle, it uses no CPU and 28 MB.
 
@@ -310,7 +310,7 @@ Power notes:
 
 Timeline notes:
 
-- One record a minute (averages, plus the peak processor load), a week kept, in `~/Library/Application Support/Dotmeter/timeline.json`, about a megabyte. It is written every five minutes and when the app quits, including when it is ended by a signal.
+- One record a minute (averages, plus the peak processor load), a week kept, in `~/Library/Application Support/Dotmeter/timeline.json`, about two megabytes. It is saved every five minutes and when the app quits, including when it is ended by a signal: the whole file once an hour and at a quit, and in between a small `timeline.json.recent` beside it with what is new (see "The timeline on disk").
 - Events come from the same readings as everything else. In the background the process list is read every thirty seconds, so "what was on top" can be that old.
 - Nothing is recorded while Dotmeter is not running, and the page says how much of each day it has.
 
@@ -394,6 +394,30 @@ A launch used to hold the main thread for about 320 ms before anything could app
 (Medians of nine launches each, turn about, on a busy Mac, from the start of the process; the window from the outside. `DOTMETER_LOG_LAUNCH=1` prints the steps.)
 
 The timeline file and the disk's figures are still read on the main thread, on purpose. Reading those on other threads as well was built and measured: it brought the window another 70 ms sooner, but the main thread then had to wait for another one, and the history became something that arrives later. A timeline store is only ever made from a file that has been read, never empty with the file filled in afterwards: a quit or a `kill` in between would save the empty one over years of history. A disk that is slow to answer holds up the launch, as it always has.
+
+### The timeline on disk
+
+Every save used to write the whole timeline: 636 MB a day for a full week and five years of the energy ledger. Now the whole file is written by the first save after a launch, by every twelfth after that (an hour) and when the app quits. The saves in between write a small file beside it with everything since (`TimelineDisk.swift`).
+
+| A full week and five years of the ledger | Before | After |
+| --- | --- | --- |
+| Written in a day of 288 saves | 636 MB | 102 MB |
+| CPU for a save | 32 ms | 3.2 ms, and 31 ms once an hour |
+| CPU for the save at quit | 31 ms | 31 ms |
+| What the main thread pays for a save | 0.02 ms | 0.02 ms |
+| Reading it at launch | 34 ms | 35 ms, or 36 ms after a crash |
+
+(The day was simulated by driving the store; bytes are the process's own `ri_logical_writes`. The events are most of the small file: three hundred of them, each with three apps, make it 170 KB.)
+
+- **Which small file belongs to which whole one.** Every whole file has a stamp of its own and the small one names it. One that names another file is not read, and is replaced by the next small one. Readers take the small file first and the whole one second, so a whole file written in between already holds what the small one did.
+- **What is in it.** The minutes since the whole file, the ledger's last day in that file and any after it, and the events, speed tests and crash reports as they are now, all of them. Leaving out events that had not changed would make it smaller and need rules for what was changed, forgotten or put in out of order.
+- **There is no state in between.** Both files are written as the timeline always was, in full under another name and then put in place, and no save touches both. So a crash at any moment leaves the save before or the one after.
+- **Why an hour.** Written every half hour the whole file comes to 157 MB a day, every hour 102, every two hours 82, every four 73: past an hour there is little left to win, and what is at stake doubles. The saves are counted, so no clock can put it off.
+- **What is at stake.** An older version reads only the whole file. After a quit that is everything; after a crash it misses what came since, an hour at most. The same goes for a small file that is damaged.
+- **When either cannot be written, the other is tried**, so a full disk that has no room for the whole file may still take the small one.
+- **Two copies of the app on one file**: the last to save wins, as before. A copy that finds a file it did not write in place of its own writes the whole one.
+- **A file that cannot be read** is moved aside as `timeline.json.unreadable-<date>`, with the small one, before a new one is written. It used to be written over, years of the ledger with it. The app does not say so anywhere yet, and Clear history leaves such a file where it is.
+- **A journal of lines was tried first**, 6 MB a day. It needed numbered lines with checksums, rules for lines that were cut short, damaged or missing, its own way of writing files and up to a day at stake.
 
 ### A second round
 
@@ -481,6 +505,7 @@ $BIN --self-test command         # the command's words and JSON shapes, the AI s
 $BIN --self-test watch           # crash report headers from fixtures, coalescing, the microphone rules on a fake source, one live read
 $BIN --self-test health          # the SMART decoder on a made-up log, accessories from made-up entries, the low-battery event, one live read
 $BIN --self-test launch          # a launch with a history that is slow to read: a quit, a recorded minute or a clear at once loses nothing, and the first pass waits for the sensors
+$BIN --self-test timeline        # the timeline's two files: a day read back after every save, ten days with quits and crashes, damaged, mixed up, shared, not writable (about 25 s)
 $BIN status                      # the command itself: any of status, cpu, graphics, memory, thermals, network, power, storage, apps, usb, timeline
 $BIN --bench-draw                # wall and CPU time per bar redraw, per pixel format
 $BIN --scan-test /Applications   # time the disk walker on one folder
@@ -499,7 +524,7 @@ $BIN --render-card out.png scan  # the storage card alone at 2x: rest | scan | c
 | `DOTMETER_STORAGE_DEMO=1` | Storage card replays the reference recording's dataset and timing. Touches nothing on disk. |
 | `DOTMETER_SHOW_WINDOW=1`, `DOTMETER_SHOW_PANEL=1` | Open the window or the panel. |
 | `DOTMETER_SECTION=dashboard\|cpu\|gpu\|memory\|storage\|thermal\|network\|power\|timeline\|startup\|claude` | Open the window on that area. |
-| `DOTMETER_TIMELINE_PATH=file` | Keep the timeline in that file instead of Application Support. Every test run should set it, so tests stay out of the real history. |
+| `DOTMETER_TIMELINE_PATH=file` | Keep the timeline in that file, and the small one beside it, instead of Application Support. Every test run should set it, so tests stay out of the real history. |
 | `DOTMETER_TIMELINE_DEMO=1`, `DOTMETER_DEBUG_METRIC=heat\|cpu\|…` | A made-up week with events and speed tests, never written down; and which metric the Timeline opens on. |
 | `DOTMETER_POWER_DEMO=laptop\|charging\|low\|full` | Reports a made-up MacBook in that state, which also turns on the Battery area, its menu bar item, and (with the timeline demo) a week of charge history. |
 | `DOTMETER_ENERGY_PRICE=0.16`, `DOTMETER_ENERGY_PERIOD=today\|week\|month\|year\|all` | A price per kWh and a period for one run, without saving either. With the timeline demo there are five months of made-up days behind them. |
