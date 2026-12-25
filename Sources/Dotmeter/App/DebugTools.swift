@@ -677,6 +677,26 @@ enum DebugTools {
         check("a wide card never leaves half a row empty above it", early == ["cpu,gpu", "assistant", "memory"], early)
         check("one column is one card a row", DashboardOrder.rows(desk, columns: 1).count == desk.count)
         check("the panel shows the areas only, in the same order", Array(DashboardOrder.resolve(saved: saved, available: desk).filter(\.inPanel).map(\.rawValue).prefix(3)) == ["network", "thermal", "cpu"] && !desk.filter(\.inPanel).contains(.assistant))
+        // A card's lines fade for new wording only: a fade on every reading lays out the whole page thirty times.
+        func suggestion(_ text: String, _ button: String) -> MeterFooter { .suggestion(icon: .swatch, rgb: PX.blue, text: text, action: MeterAction(title: button) {}) }
+        let still: [(String, String)] = [
+            (MeterStatus.plain("2 cores pinned · load 9.8").key, MeterStatus.plain("14 cores pinned · load 10.2").key),
+            (MeterStatus.plain("Fans at 998 rpm · 0% of range").key, MeterStatus.plain("Fans at 1,012 rpm · 1% of range").key),
+            (MeterStatus.plain("Fans at 998 rpm").key, MeterStatus.plain("Fans at 1\u{202F}012 rpm").key),
+            (MeterStatus.success("Freed 9.8 GB.", "380 GB available").key, MeterStatus.success("Freed 9.8 GB.", "380.4 GB available").key),
+            (suggestion("Safari is using 104% CPU, a full core.", "Quit").key, suggestion("Safari is using 99.5% CPU, a full core.", "Quit").key),
+            (MeterFooter.success("Working: 77.0 W is well above idle.").key, MeterFooter.success("Working: 102 W is well above idle.").key),
+        ]
+        check("new figures change in place", still.allSatisfy { $0.0 == $0.1 }, still.filter { $0.0 != $0.1 })
+        let fades: [(String, String)] = [
+            (MeterStatus.plain("No core pinned · load 9.8").key, MeterStatus.plain("1 core pinned · load 9.8").key),
+            (MeterStatus.plain("380 GB available").key, MeterStatus.success("Freed 2 GB.", "380 GB available").key),
+            (MeterStatus.plain("380 GB available").key, MeterStatus.warning("380 GB available").key),
+            (MeterFooter.success("Nothing is working hard right now.").key, suggestion("Safari is using 104% CPU, a full core.", "Quit").key),
+            (suggestion("Safari is using 104% CPU, a full core.", "Quit").key, suggestion("Mail is using 104% CPU, a full core.", "Quit").key),
+            (suggestion("Safari is using 104% CPU, a full core.", "Quit").key, suggestion("Safari is using 104% CPU, a full core.", "Confirm quit").key),
+        ]
+        check("new wording fades", fades.allSatisfy { $0.0 != $0.1 }, fades.filter { $0.0 == $0.1 })
         print(failed == 0 ? "all checks pass" : "\(failed) FAILED")
     }
 
