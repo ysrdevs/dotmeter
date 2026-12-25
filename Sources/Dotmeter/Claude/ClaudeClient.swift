@@ -97,6 +97,12 @@ struct ClaudeClient {
                 try await run(system: system, messages: messages, format: format, cache: cache, useFallbacks: false, continuation: continuation)
                 return
             }
+            // It may be the mark that was refused: the same question once more without it, and none after that.
+            if http.statusCode == 400, let cache, asked?.marked == true {
+                cache.stopMarking()
+                try await run(system: system, messages: messages, format: format, cache: cache, useFallbacks: useFallbacks, continuation: continuation)
+                return
+            }
             throw ClaudeError.http(http.statusCode, message)
         }
 

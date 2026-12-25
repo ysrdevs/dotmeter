@@ -39,6 +39,8 @@ final class PromptCache: @unchecked Sendable {
     private var kept: [ClaudeMessage]?
     /// Claude did not read back what it should have. Then there is nothing to gain here.
     private var missed = false
+    /// A marked question was refused. This holds for the whole conversation, whatever the model.
+    private var refused = false
 
     func ask(model: String, effort: String, system: String, messages: [ClaudeMessage], now: ContinuousClock.Instant = .now) -> Request {
         lock.lock()
@@ -52,7 +54,7 @@ final class PromptCache: @unchecked Sendable {
         let quick = lastStart.map { now - $0 < Self.lifetime } ?? false
         let readable = quick && kept.map { messages.starts(with: $0) } ?? false
         let premium = size * Self.writePremium
-        let marked = quick && !missed && (readable || extra + premium <= (sent + size) * Self.allowance)
+        let marked = quick && !missed && !refused && (readable || extra + premium <= (sent + size) * Self.allowance)
         // Counted as wasted until the answer says otherwise, in case it never comes.
         if marked { extra += premium }
         asked += 1
@@ -65,6 +67,9 @@ final class PromptCache: @unchecked Sendable {
         defer { lock.unlock() }
         if request.marked, request.number == asked { extra -= request.size * Self.writePremium }
     }
+
+    /// No more marks in this conversation.
+    func stopMarking() { lock.withLock { refused = true } }
 
     /// The answer to a request has started. `usage` is what Claude counted for it.
     func answered(_ request: Request, usage: [String: Any]) {

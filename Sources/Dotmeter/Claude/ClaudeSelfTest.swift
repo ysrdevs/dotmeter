@@ -93,14 +93,15 @@ extension DebugTools {
         check("and is read back once one is kept", zip(run.all, run.all.dropFirst()).allSatisfy { !$0.marked || $1.read > 0 })
         check("the mark is the only difference, and changes no text", run.all.allSatisfy { $0.keys.subtracting(["cache_control"]) == run.all[0].keys } && run.all.last?.mark == ["type": "ephemeral"])
 
-        MadeUpClaude.next = .drop
+        MadeUpClaude.dropsNext = true
         await ask(1)
         let dropped = { if case .failed = session.state { return true } else { return false } }()
         await ask(2)
         let after = look()
         check("a dropped answer, then on: the questions before it are still read back", dropped && after.all.count == 3 && after.all[1].read > 0 && after.all[2].read > 0, after.all.map(\.read))
-        MadeUpClaude.next = .refuseFallbacks
+        MadeUpClaude.refuses = ["fallbacks"]
         await ask(1)
+        MadeUpClaude.refuses = []
         let again = look()
         check("asked again without the fallback: the same question, still marked", again.marks == [true, true] && again.all[0].messages == again.all[1].messages && again.all[1].read > 0, again.marks)
         session.reset()
@@ -116,6 +117,49 @@ extension DebugTools {
         await settle()
         await ask(2)
         check("a check-up and the first questions after it: plain", look().marks == [false, false, false])
+
+        // The mark itself refused, alone and together with the fallback, and errors that have nothing to do with it.
+        model = "claude-opus-5-5"
+        session.reset()
+        MadeUpClaude.refuses = ["cache_control"]
+        await ask(12)
+        let refusal = look(), at = refusal.marks.firstIndex(of: true) ?? 0
+        check("the mark refused: the same question answered plain, and no more marks", session.state == .done && session.turns.count == 12 && refusal.all.count == 13
+            && refusal.marks.filter { $0 }.count == 1 && refusal.all[at].messages == refusal.all[at + 1].messages, refusal.marks)
+        MadeUpClaude.refuses = []
+        model = "claude-sonnet-5-5"
+        await ask(10)
+        let elsewhere = look().marks
+        check("nor with another model in the same conversation", elsewhere.count == 10 && !elsewhere.contains(true), elsewhere)
+        model = "claude-opus-5-5"
+        for (order, wanted) in [(["fallbacks", "cache_control"], ["mark fallback", "mark", ""]), (["cache_control", "fallbacks"], ["mark fallback", "fallback", ""])] {
+            session.reset()
+            await ask(11)
+            _ = look()
+            MadeUpClaude.refuses = order
+            await ask(1)
+            MadeUpClaude.refuses = []
+            let tries = look().all.map { [$0.marked ? "mark" : nil, $0.keys.contains("fallbacks") ? "fallback" : nil].compactMap { $0 }.joined(separator: " ") }
+            let answered = session.state == .done
+            await ask(1)
+            check("\(order[0]) refused, then \(order[1]): one more try for each, then plain", answered && tries == wanted && look().marks == [false], tries)
+        }
+        session.reset()
+        await ask(11)
+        _ = look()
+        (MadeUpClaude.refuses, MadeUpClaude.status) = (["messages"], 529)
+        await ask(1)
+        let busy = look().marks, told = session.state
+        (MadeUpClaude.refuses, MadeUpClaude.status) = ([], 400)
+        await ask(1)
+        check("another error than 400: not tried again, and marks go on", busy == [true] && told == .failed(ClaudeError.http(529, "").localizedDescription) && look().marks == [true], (busy, told))
+        MadeUpClaude.refuses = ["messages"]
+        await ask(1)
+        check("a 400 for another reason: tried once more, and that answer's error is shown", look().marks == [true, false] && session.state == .failed(ClaudeError.http(400, "messages: refused, 2").localizedDescription) && session.turns.count == 12, session.state)
+        await ask(1)
+        check("a 400 without a mark: not tried again", look().marks == [false] && session.state == .failed(ClaudeError.http(400, "messages: refused, 1").localizedDescription), session.state)
+        MadeUpClaude.refuses = []
+
         do {
             for try await _ in session.client()!.stream(system: "s", messages: [ClaudeMessage(role: "user", content: "x")]) {}
         } catch { check("Explain's way of asking", false, error) }
@@ -163,7 +207,6 @@ private final class MadeUpCache {
 
 /// Answers for api.anthropic.com inside this process, so that no request leaves it.
 private final class MadeUpClaude: URLProtocol {
-    enum Mood { case answer, drop, refuseFallbacks }
     struct Seen {
         /// The messages as they were written in the request, without the closing bracket.
         let messages: Data
@@ -175,12 +218,16 @@ private final class MadeUpClaude: URLProtocol {
         var marked: Bool { mark != nil }
     }
 
-    nonisolated(unsafe) static var next = Mood.answer
+    /// The next answer breaks off half way.
+    nonisolated(unsafe) static var dropsNext = false
+    /// A request with any of these fields gets `status`, and an error naming the first of them it has.
+    nonisolated(unsafe) static var refuses: [String] = []
+    nonisolated(unsafe) static var status = 400
     nonisolated(unsafe) private static var seen: [Seen] = []
     nonisolated(unsafe) private static var cache = MadeUpCache()
     private static let lock = NSLock()
 
-    static func reset() { lock.withLock { (seen, cache, next) = ([], MadeUpCache(), .answer) } }
+    static func reset() { lock.withLock { (seen, cache) = ([], MadeUpCache()) } }
     static func take() -> [Seen] { lock.withLock { defer { seen = [] }; return seen } }
 
     override class func canInit(with request: URLRequest) -> Bool { request.url?.host == ClaudeClient.endpoint.host }
@@ -201,28 +248,27 @@ private final class MadeUpClaude: URLProtocol {
         var rest = body
         for key in ["messages", "cache_control", "fallbacks"] { rest[key] = nil }
         let setting = String(describing: (body["model"], (body["output_config"] as? NSDictionary)))
-        let mood = Self.lock.withLock {
-            defer { Self.next = .answer }
-            return Self.next
-        }
+        let refused = Self.refuses.first { body[$0] != nil }
+        var place = 0
         let usage = Self.lock.withLock {
             let mark = body["cache_control"] as? [String: String]
-            let usage = mood == .refuseFallbacks ? MadeUpCache.Usage() : Self.cache.usage(setting: setting, system: body["system"] as? String ?? "", messages: turns.map { ClaudeMessage(role: $0["role"] ?? "", content: $0["content"] ?? "") }, marked: mark != nil, now: .now)
+            let usage = refused != nil ? MadeUpCache.Usage() : Self.cache.usage(setting: setting, system: body["system"] as? String ?? "", messages: turns.map { ClaudeMessage(role: $0["role"] ?? "", content: $0["content"] ?? "") }, marked: mark != nil, now: .now)
             Self.seen.append(Seen(messages: Self.messages(in: data), rest: rest as NSDictionary, keys: Set(body.keys), mark: mark, read: usage.read))
+            place = Self.seen.count
             return usage
         }
-        let refused = mood == .refuseFallbacks
-        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: refused ? 400 : 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "text/event-stream"])!, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: refused == nil ? 200 : Self.status, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "text/event-stream"])!, cacheStoragePolicy: .notAllowed)
         func send(_ event: [String: Any]) {
             guard let json = try? JSONSerialization.data(withJSONObject: event) else { return }
-            client?.urlProtocol(self, didLoad: refused ? json : Data("data: ".utf8) + json + Data("\n\n".utf8))
+            client?.urlProtocol(self, didLoad: refused != nil ? json : Data("data: ".utf8) + json + Data("\n\n".utf8))
         }
-        if refused {
-            send(["type": "error", "error": ["type": "invalid_request_error", "message": "fallbacks: not available"]])
+        if let refused {
+            send(["type": "error", "error": ["type": "invalid_request_error", "message": "\(refused): refused, \(place)"]])
         } else {
             send(["type": "message_start", "message": ["usage": usage.fields]])
             for word in ["**Photos** is ", "\"indexing\" é 日本.\n", "- Leave it. "] { send(["type": "content_block_delta", "delta": ["type": "text_delta", "text": word]]) }
-            if mood == .drop {
+            if Self.dropsNext {
+                Self.dropsNext = false
                 // Long enough for what came before to be read: an error overtakes it otherwise.
                 Thread.sleep(forTimeInterval: 0.1)
                 client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost))
