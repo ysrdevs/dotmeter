@@ -434,8 +434,44 @@ extension DebugTools {
               "the demo lists \(demo.peers.map(\.hello.name).joined(separator: ", ")), one of them gone quiet, under a made-up code, and listens to nothing")
         demo.setOn(false)
 
+        waitingCards(hello, full, check)
+
         let savedAfter = ["macsOn", "macsCode", "macsID", "macsAddresses"].map { defaults.object(forKey: $0).map { "\($0)" } ?? "unset" }
         check(savedBefore == savedAfter, "nothing the app remembers was changed by any of this")
         print(failed == 0 ? "all \(passed) checks pass" : "\(failed) of \(passed + failed) FAILED")
+    }
+
+    /// With many Macs, the page's cards that cannot be seen wait; the ones that can be never do.
+    @MainActor
+    private static func waitingCards(_ hello: MacHello, _ full: MacReading, _ check: (Bool, String) -> Void) {
+        let pitch = Double(MacCard.height + 20)
+        var wrong = 0
+        for top in stride(from: -60.0, through: 2200, by: 7.25) {
+            for tall in [1.0, 342.75, 560, 1380] {
+                let rows = MacsGrid.rows(in: CGRect(x: 0, y: top, width: 100, height: tall), gap: 20)
+                for row in 0..<12 where rows.contains(row) != (Double(row) * pitch < top + tall && Double(row + 1) * pitch > top) { wrong += 1 }
+            }
+        }
+        check(wrong == 0 && MacsGrid.rows(in: nil, gap: 20).contains(400), "a row of cards is live exactly while some of it is in view, wherever the page is scrolled to")
+        let watched = MacPeer(hello: hello), held = HeldCard()
+        watched.take(full)
+        func card(live: Bool) -> (card: MacCard?, redrawn: () -> Bool) {
+            final class Flag: @unchecked Sendable { var raised = false }
+            let flag = Flag()
+            let card = withObservationTracking {
+                held.card(live: live) { MacCard(hello: watched.hello, reading: watched.reading) }
+            } onChange: { flag.raised = true }
+            return (card, { flag.raised })
+        }
+        var later = full
+        later.cpu = 0.77
+        let away = { () -> (card: MacCard?, redrawn: () -> Bool) in _ = card(live: true); return card(live: false) }()
+        watched.take(later)
+        let back = card(live: true)
+        var latest = later
+        latest.cpu = 0.11
+        watched.take(latest)
+        check(!away.redrawn() && away.card?.reading == full, "a card that waits keeps its last figures and is not redrawn by a new reading")
+        check(back.card?.reading == later && back.redrawn(), "back in view it has the newest figures at once, and the next reading redraws it")
     }
 }
