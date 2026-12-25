@@ -24,10 +24,17 @@ final class AnalysisSession {
     /// Apps as they were when the analysis started; used for icons so the card is independent of live refreshes.
     private(set) var appsAtStart: [AppUsage] = []
 
-    @ObservationIgnored private var transcript: [ClaudeMessage] = []
+    @ObservationIgnored private var transcript: [ClaudeMessage] = [] {
+        didSet { if transcript.isEmpty { cache = PromptCache() } }
+    }
+    /// Which questions of this conversation are marked for keeping. A new conversation starts a new one.
+    @ObservationIgnored private var cache = PromptCache()
     @ObservationIgnored private var task: Task<Void, Never>?
     /// Supplies the storage summary when there is one; set once by the app shell.
     @ObservationIgnored var storageSummary: () -> String? = { nil }
+
+    /// Who is asked. A self-test puts a client of its own here.
+    @ObservationIgnored var client: @MainActor () -> AIClient? = { AIClient.current() }
 
     var isStreaming: Bool { state == .streaming }
 
@@ -96,7 +103,7 @@ final class AnalysisSession {
             return
         }
         let settings = AppSettings.shared
-        guard let client = AIClient.current() else {
+        guard let client = client() else {
             state = .failed("Add your \(settings.provider.company) API key in Settings to analyze.")
             return
         }
@@ -108,14 +115,15 @@ final class AnalysisSession {
         state = .streaming
         modelUsed = settings.modelTitle
 
-        let messages = transcript
+        let messages = transcript, cache = cache
         let structured = question == nil
         task = Task { [weak self] in
             do {
                 let stream = client.stream(
                     system: structured ? AnalysisPrompt.system : AnalysisPrompt.chatSystem,
                     messages: messages,
-                    format: structured ? AnalysisReport.schema : nil
+                    format: structured ? AnalysisReport.schema : nil,
+                    cache: cache
                 )
                 for try await chunk in stream {
                     guard let self, !Task.isCancelled else { return }

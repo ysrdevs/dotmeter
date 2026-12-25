@@ -425,6 +425,8 @@ enum DebugTools {
             try? FileManager.default.removeItem(at: path)
         case "usb":
             usbSelfTest()
+        case "claude":
+            await claudeSelfTest(models: models)
         case "openai":
             openAISelfTest()
         case "dashboard":

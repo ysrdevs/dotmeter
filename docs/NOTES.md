@@ -270,6 +270,12 @@ The first answer is requested as JSON against a schema and rendered natively; fo
 
 The OpenAI side was built and tested without an OpenAI key: the request and every stream event are checked by `--self-test openai`, and a whole analysis was run against a stand-in server on this Mac that speaks the same protocol (a good answer, a rejected key, an empty balance, an answer cut short). It has not yet made a real call to OpenAI.
 
+**Long conversations with Claude.** Every question sends the whole conversation again. Claude can keep what it has read and read it back for a tenth of the price or less, but only when a request asks for that (`cache_control`), keeping costs a quarter more than plain input, and what is kept is gone five minutes after the start of the last request that used it. So `PromptCache` keeps count for each conversation, from the token counts Claude sends with every answer, and marks a question only when the one before was marked and can still be read back, or when questions come less than five minutes apart and the quarter leaves the conversation at most 5% dearer than with no marks, even if nothing is ever read back. With ordinary answers that is from about the seventh question. A first question, a question after a long pause, Explain and the check-up are never marked. Another model or effort, a check-up, and Clear start the count again. If Claude does not read back what it should have, the conversation gets no more marks; that would leave it at most 8.4% dearer in the shapes tried.
+
+By documented prices at 3.5 bytes a token, the input of 20 quick questions to Opus 5.5 comes to $0.14 in place of $0.44, and of 50 to $0.26 in place of $1.99; the worst pattern found costs 5% more. **These figures are calculated: no real answer has been read back from Claude's cache yet.** To see it, ask ten quick questions and look at the "Rate Limit Use + Caching - Input Tokens" chart on platform.claude.com/usage. OpenAI does this without being asked, so its request is as it was.
+
+A question's JSON is written with its keys sorted, because Swift otherwise swaps the two keys of a message from one request to the next. The check-up's is not: Claude writes a report in the order of the schema's keys, and sorting would put the verdict last.
+
 ## How it reads the machine
 
 | Reading | Source |
@@ -445,6 +451,7 @@ $BIN --bench                     # time each collector: elapsed, and how much of
 $BIN --usb                       # every port, cable, link, device and screen as text, with the verdicts
 $BIN --usb --json                # the same as JSON, raw identity words and certificate number included
 $BIN --self-test usb             # decoders, verdicts and the cable record, on made-up ports and a file of its own
+$BIN --self-test claude          # which questions are marked for Claude's cache and what that costs, on 5,440 made-up conversations; the real client against answers made inside the process
 $BIN --self-test uninstall       # the rule for what the helper may delete, and the search for leftovers, on a made-up app
 open -n -W --stdout out.txt /Applications/Dotmeter.app --args --helper-test   # the helper for real, on locked made-up apps (asks for it if it is off)
 $BIN --self-test openai          # the OpenAI request and stream parsing, without OpenAI
