@@ -8,8 +8,6 @@ final class ThermalSampler {
     private var temperatureKeys: [String] = []
     private var fanCount = 0
     private var lastScan = Date.distantPast
-    /// What the scan read, for the sample that follows it at once.
-    private var scanned: [String: Double] = [:]
 
     /// Reading all ~600 sensors costs ~120 ms, so most samples only refresh the hottest few per group
     /// and a full pass runs every `fullReadEvery` samples to re-pick them.
@@ -30,13 +28,9 @@ final class ThermalSampler {
         lastScan = Date()
         fanCount = Int(smc.readDouble("FNum") ?? 0)
         var keys: [String] = []
-        scanned = [:]
         for key in smc.allKeys() where key.hasPrefix("T") {
             guard let info = smc.info(for: key), info.type == "flt " || info.type == "sp78" else { continue }
-            if let value = smc.readDouble(key), value > 1, value < 130 {
-                keys.append(key)
-                scanned[key] = value
-            }
+            if let value = smc.readDouble(key), value > 1, value < 130 { keys.append(key) }
         }
         temperatureKeys = keys
     }
@@ -116,15 +110,11 @@ final class ThermalSampler {
     private func readSensors() -> [TemperatureReading] {
         guard let smc else { return [] }
         defer { sampleCount += 1 }
-        // A scan has just read every sensor. Reading them all again a moment later costs another 100 ms, for the
-        // same figures; a second after the scan began they are too old to pass for new.
-        let fresh = Date().timeIntervalSince(lastScan) < 1 ? scanned : [:]
-        scanned = [:]
         let full = sampleCount % fullReadEvery == 0 || cachedSensors.isEmpty
         if full {
             var all: [TemperatureReading] = []
             for key in temperatureKeys {
-                guard let value = fresh[key] ?? smc.readDouble(key), value > 1, value < 130 else { continue }
+                guard let value = smc.readDouble(key), value > 1, value < 130 else { continue }
                 all.append(TemperatureReading(key: key, label: Self.label(for: key), celsius: value, group: Self.group(for: key)))
             }
             all.sort { $0.celsius > $1.celsius }

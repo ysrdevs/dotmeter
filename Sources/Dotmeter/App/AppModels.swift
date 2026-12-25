@@ -3,16 +3,13 @@ import SwiftUI
 /// Everything the views share, made once.
 @MainActor
 final class AppModels {
-    // The slow parts of a launch, started here on other threads while macOS sets the app up on this one. The models
-    // made from them are made when first asked for, and wait then for whatever is not there yet: none of them is
-    // ever seen, or saved, without its data. The monitor starts its collectors the same way.
-    private var timelineFile: Early<TimelineStore.Saved>! = Early { TimelineStore.read() }
-    private var startupDisk: Early<StorageVolume>! = Early { StorageModel.standardBackend().volume() }
-
     let monitor = SystemMonitor()
     let analysis = AnalysisSession()
+    let storage = StorageModel()
     let quit = QuitModel()
     let explainer = Explainer()
+    let timeline = TimelineStore()
+    let speed = SpeedTestModel()
     let loginItems = LoginItemsModel()
     let cables = CableStore()
     let uninstallHelper = UninstallHelper()
@@ -22,31 +19,17 @@ final class AppModels {
     let macs = MacsModel()
     let watch = ActivityWatch()
 
-    private(set) lazy var timeline: TimelineStore = LaunchLog.time("the timeline") {
-        defer { timelineFile = nil }
-        return TimelineStore(timelineFile.get())
-    }
-    private(set) lazy var storage: StorageModel = LaunchLog.time("the storage model") {
-        defer { startupDisk = nil }
-        let storage = StorageModel(volume: startupDisk.get())
+    init() {
+        analysis.storageSummary = { [weak storage] in storage?.claudeSummary }
+        explainer.storageSummary = { [weak storage] in storage?.claudeSummary }
+        explainer.timelineSummary = { [weak timeline] in timeline?.weekSummary() }
         storage.helper = uninstallHelper
-        return storage
-    }
-    private(set) lazy var speed: SpeedTestModel = {
-        let speed = SpeedTestModel()
         speed.store = timeline
         speed.load(timeline.speedTests)
-        return speed
-    }()
-
-    init() {
-        analysis.storageSummary = { [weak self] in self?.storage.claudeSummary }
-        explainer.storageSummary = { [weak self] in self?.storage.claudeSummary }
-        explainer.timelineSummary = { [weak self] in self?.timeline.weekSummary() }
         monitor.addObserver { [weak quit] snapshot in quit?.reconcile(with: snapshot.apps) }
         // The disk is read on every tick; the storage figures, in the menu bar and everywhere else, follow it.
-        monitor.addObserver { [weak self] snapshot in
-            if snapshot.disk.total > 0 { self?.storage.follow(free: snapshot.disk.free) }
+        monitor.addObserver { [weak storage] snapshot in
+            if snapshot.disk.total > 0 { storage?.follow(free: snapshot.disk.free) }
         }
         // A followed cable's record builds whether or not the USB area is open: the ports are read when something
         // is plugged in or pulled out, and once a minute besides, for as long as any cable is being followed.

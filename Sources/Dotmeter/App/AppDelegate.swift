@@ -41,12 +41,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
+        AlertCenter.shared.attach(to: monitor, store: models.timeline)
         saveOnSignal()
         let controller = StatusController(models: models)
         statusController = controller
         LaunchLog.reached("menu bar items")
-        // After the menu bar items, which need nothing from the timeline: this is where it is first waited for.
-        AlertCenter.shared.attach(to: monitor, store: models.timeline)
         // What goes on whether or not anything is open: who is using the microphone or camera, which apps crashed,
         // this Mac being shown to the user's other Macs, and the floating meter if it was left on.
         models.watch.start(models: models)

@@ -240,7 +240,7 @@ final class TimelineStore {
         return days
     }
 
-    /// Reads the file. A full one takes tens of milliseconds, so the app has it read off the main thread.
+    /// Reads the file. A full one takes tens of milliseconds.
     nonisolated static func read() -> Saved {
         guard !demo else { return Saved() }
         // Debug: DOTMETER_TIMELINE_PATH keeps test runs out of the real history, the journal included.
