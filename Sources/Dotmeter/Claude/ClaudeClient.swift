@@ -1,6 +1,6 @@
 import Foundation
 
-struct ClaudeMessage: Codable {
+struct ClaudeMessage: Codable, Equatable {
     let role: String
     let content: String
 }
@@ -41,12 +41,13 @@ struct ClaudeClient {
         model.hasPrefix("claude-opus-5") || model.hasPrefix("claude-sonnet-5-5") || model.hasPrefix("claude-fable")
     }
 
-    /// `format` is an optional JSON schema for structured output (`output_config.format`).
-    func stream(system: String, messages: [ClaudeMessage], format: [String: Any]? = nil) -> AsyncThrowingStream<String, Error> {
+    /// `format` is an optional JSON schema for structured output (`output_config.format`). `cache` is the
+    /// conversation's own, when there is one: without it nothing is marked.
+    func stream(system: String, messages: [ClaudeMessage], format: [String: Any]? = nil, cache: PromptCache? = nil) -> AsyncThrowingStream<String, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
                 do {
-                    try await run(system: system, messages: messages, format: format, useFallbacks: Self.supportsFallbacks(model), continuation: continuation)
+                    try await run(system: system, messages: messages, format: format, cache: cache, useFallbacks: Self.supportsFallbacks(model), continuation: continuation)
                     continuation.finish()
                 } catch {
                     continuation.finish(throwing: error)
@@ -56,7 +57,7 @@ struct ClaudeClient {
         }
     }
 
-    private func run(system: String, messages: [ClaudeMessage], format: [String: Any]?, useFallbacks: Bool, continuation: AsyncThrowingStream<String, Error>.Continuation) async throws {
+    private func run(system: String, messages: [ClaudeMessage], format: [String: Any]?, cache: PromptCache?, useFallbacks: Bool, continuation: AsyncThrowingStream<String, Error>.Continuation) async throws {
         var request = URLRequest(url: Self.endpoint)
         request.httpMethod = "POST"
         request.timeoutInterval = 120
@@ -76,6 +77,10 @@ struct ClaudeClient {
             "output_config": outputConfig,
         ]
         if useFallbacks { body["fallbacks"] = "default" }
+        // Marks the end of the conversation so far. It sits beside the messages, which stay as they are.
+        let asked = cache?.ask(model: model, effort: effort, system: system, messages: messages)
+        if asked?.marked == true { body["cache_control"] = ["type": "ephemeral"] }
+        // The same bytes from one request to the next, or what is kept could not be read back.
         request.httpBody = JSON.request(body)
 
         let (bytes, response) = try await URLSession.shared.bytes(for: request)
@@ -84,10 +89,17 @@ struct ClaudeClient {
         if http.statusCode != 200 {
             var text = ""
             for try await line in bytes.lines { text += line }
+            if let asked { cache?.turnedDown(asked) }
             let message = Self.errorMessage(in: text) ?? text
             // If the fallback beta is not enabled for this org, retry once without it rather than failing the whole feature.
             if useFallbacks, http.statusCode == 400, message.contains("anthropic-beta") || message.contains("fallbacks") {
-                try await run(system: system, messages: messages, format: format, useFallbacks: false, continuation: continuation)
+                try await run(system: system, messages: messages, format: format, cache: cache, useFallbacks: false, continuation: continuation)
+                return
+            }
+            // It may be the mark that was refused: the same question once more without it, and none after that.
+            if http.statusCode == 400, let cache, asked?.marked == true {
+                cache.stopMarking()
+                try await run(system: system, messages: messages, format: format, cache: cache, useFallbacks: useFallbacks, continuation: continuation)
                 return
             }
             throw ClaudeError.http(http.statusCode, message)
@@ -100,6 +112,8 @@ struct ClaudeClient {
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let type = json["type"] as? String else { continue }
             switch type {
+            case "message_start":
+                if let asked, let usage = (json["message"] as? [String: Any])?["usage"] as? [String: Any] { cache?.answered(asked, usage: usage) }
             case "content_block_delta":
                 if let delta = json["delta"] as? [String: Any], delta["type"] as? String == "text_delta", let text = delta["text"] as? String {
                     continuation.yield(text)

@@ -63,10 +63,11 @@ struct AIClient {
         return AIClient(provider: provider, apiKey: key, model: settings.activeModel, effort: settings.effort)
     }
 
-    /// `format` is an optional JSON schema for a structured answer.
-    func stream(system: String, messages: [ClaudeMessage], format: [String: Any]? = nil) -> AsyncThrowingStream<String, Error> {
+    /// `format` is an optional JSON schema for a structured answer. `cache` is for Claude; OpenAI keeps what it
+    /// has read without being asked.
+    func stream(system: String, messages: [ClaudeMessage], format: [String: Any]? = nil, cache: PromptCache? = nil) -> AsyncThrowingStream<String, Error> {
         switch provider {
-        case .anthropic: return ClaudeClient(apiKey: apiKey, model: model, effort: effort).stream(system: system, messages: messages, format: format)
+        case .anthropic: return ClaudeClient(apiKey: apiKey, model: model, effort: effort).stream(system: system, messages: messages, format: format, cache: cache)
         case .openai: return OpenAIClient(apiKey: apiKey, model: model, effort: effort).stream(system: system, messages: messages, format: format)
         }
     }
