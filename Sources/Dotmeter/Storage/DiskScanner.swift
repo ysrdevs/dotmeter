@@ -217,14 +217,20 @@ struct DiskStorageBackend: StorageBackend {
 
     func volume() -> StorageVolume {
         let url = URL(fileURLWithPath: Self.home)
-        let keys: Set<URLResourceKey> = [.volumeTotalCapacityKey, .volumeAvailableCapacityKey, .volumeAvailableCapacityForImportantUsageKey, .volumeNameKey, .volumeLocalizedFormatDescriptionKey]
+        let keys: Set<URLResourceKey> = [.volumeTotalCapacityKey, .volumeAvailableCapacityKey, .volumeNameKey]
         guard let values = try? url.resourceValues(forKeys: keys), let total = values.volumeTotalCapacity else {
-            return StorageVolume(capacity: 0, free: 0, purgeable: 0, name: "", format: "")
+            return StorageVolume(capacity: 0, free: 0, name: "")
         }
-        let free = Double(values.volumeAvailableCapacity ?? 0)
+        return StorageVolume(capacity: Double(total), free: Double(values.volumeAvailableCapacity ?? 0), name: values.volumeName ?? "")
+    }
+
+    func volumeDetails() -> VolumeDetails {
+        let url = URL(fileURLWithPath: Self.home)
+        let keys: Set<URLResourceKey> = [.volumeAvailableCapacityKey, .volumeAvailableCapacityForImportantUsageKey, .volumeLocalizedFormatDescriptionKey]
+        guard let values = try? url.resourceValues(forKeys: keys) else { return VolumeDetails(reclaimable: 0, format: "") }
         // "Important usage" includes space macOS can reclaim on demand (local snapshots, purgeable caches).
-        let reclaimable = max(0, Double(values.volumeAvailableCapacityForImportantUsage ?? 0) - free)
-        return StorageVolume(capacity: Double(total), free: free, purgeable: reclaimable, name: values.volumeName ?? "", format: values.volumeLocalizedFormatDescription ?? "")
+        let reclaimable = max(0, Double(values.volumeAvailableCapacityForImportantUsage ?? 0) - Double(values.volumeAvailableCapacity ?? 0))
+        return VolumeDetails(reclaimable: reclaimable, format: values.volumeLocalizedFormatDescription ?? "")
     }
 
     /// Which folders feed which category. Documents takes everything else in the home folder.

@@ -38,7 +38,7 @@ enum AnalysisPrompt {
     """
 
     /// What to ask about each area, and the detail only that area has.
-    static func explainMessage(section: AppSection, snapshot s: Snapshot, history: [HistoryPoint], storage: String?, timeline: String?, question: String?, extra: String?) -> String {
+    static func explainMessage(section: AppSection, snapshot s: Snapshot, history: [HistoryPoint], storage: @autoclosure () -> String?, timeline: String?, question: String?, extra: String?) -> String {
         var focus = ""
         var detail: [String] = []
         switch section {
@@ -103,7 +103,7 @@ enum AnalysisPrompt {
         case .dashboard, .claude:
             focus = "The whole Mac: what is it doing right now, and does anything need attention?"
         }
-        var parts = [initialMessage(snapshot: s, history: history, storage: section == .storage || section == .dashboard ? storage : "(not relevant to this question)")]
+        var parts = [initialMessage(snapshot: s, history: history, storage: section == .storage || section == .dashboard ? storage() : "(not relevant to this question)")]
         if !detail.isEmpty { parts.append("Detail for this area:\n" + detail.joined(separator: "\n")) }
         if let timeline, section == .timeline || section == .dashboard || extra != nil { parts.append("What \(App.name) has recorded:\n" + timeline) }
         if let extra { parts.append(extra) }

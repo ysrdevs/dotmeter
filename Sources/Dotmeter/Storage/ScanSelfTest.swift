@@ -241,7 +241,8 @@ private final class FaultyDisk: StorageBackend, @unchecked Sendable {
     var complete = true
     var scans = 0
     var isDemo: Bool { false }
-    func volume() -> StorageVolume { StorageVolume(capacity: 100e9, free: 50e9, purgeable: 0, name: "Made up", format: "APFS") }
+    func volume() -> StorageVolume { StorageVolume(capacity: 100e9, free: 50e9, name: "Made up") }
+    func volumeDetails() -> VolumeDetails { VolumeDetails(reclaimable: 0, format: "APFS") }
     func scan(update: @escaping @Sendable (StorageScanUpdate) -> Void) async -> StorageScanResult {
         scans += 1
         update(StorageScanUpdate(id: "caches", bytes: 1e9, path: "", fraction: 0.5))

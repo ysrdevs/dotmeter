@@ -616,6 +616,19 @@ enum DebugTools {
         check("and the bar does not draw more than is used", near(bar, 100e9), bar)
         check("the menu bar says so", item(.storage, storage) == ["U 100 GB", "F 900 GB"], item(.storage, storage))
 
+        // What macOS could reclaim, and the format, are slow to ask, so following the disk never asks them. Whoever
+        // shows or tells them gets what goes with the volume as it is now, and a second reader does not ask again.
+        check("following the disk never asks what macOS could reclaim", disk.timesAsked == 0, disk.timesAsked)
+        check("nor does saying whether there is a summary", storage.hasClaudeSummary && disk.timesAsked == 0, disk.timesAsked)
+        check("Claude is told the figure", storage.claudeSummary?.hasPrefix("Disk: 100.0 GB used of 1.00 TB, 900.0 GB free now, 90.0 GB more reclaimable by macOS.\n") == true, storage.claudeSummary ?? "nothing")
+        check("the page shows the same one without asking again", storage.volumeDetails.reclaimable == 90e9 && disk.timesAsked == 1, "\(storage.volumeDetails.reclaimable) asked \(disk.timesAsked)")
+        // A view that shows the figure has to be told when it is out of date, or it would keep the old one.
+        let told = ProgressLog()
+        withObservationTracking { _ = storage.volumeDetails.reclaimable } onChange: { told.add(1) }
+        disk.free = 700e9
+        storage.follow(free: 700_000_000_000)
+        check("a view showing it hears that the disk moved, and reads the new figure", told.values.count == 1 && storage.volumeDetails.reclaimable == 70e9 && disk.timesAsked == 2, "told \(told.values.count), \(storage.volumeDetails.reclaimable) asked \(disk.timesAsked)")
+
         // The real disk, through the app's own wiring: the running monitor reads it and the storage figures follow.
         // The only thing written is a file this test makes in the temporary folder and deletes again; the saved
         // scan is read, never saved.
@@ -1143,12 +1156,13 @@ enum DebugTools {
     static func scanReport(to path: String) async {
         let backend = DiskStorageBackend()
         let volume = backend.volume()
+        let details = backend.volumeDetails()
         let start = Date()
         let result = await backend.scan { _ in }
         let elapsed = Date().timeIntervalSince(start)
         func gb(_ v: Double) -> String { String(format: "%8.1f GB", v / 1e9) }
         var lines = ["\(App.name) scan report"]
-        lines.append("volume \(volume.name) (\(volume.format)): capacity \(gb(volume.capacity)), free \(gb(volume.free)), reclaimable \(gb(volume.purgeable))")
+        lines.append("volume \(volume.name) (\(details.format)): capacity \(gb(volume.capacity)), free \(gb(volume.free)), reclaimable \(gb(details.reclaimable))")
         let used = volume.capacity - volume.free
         var measured = 0.0
         for info in StorageCategoryInfo.all where info.id != "system" {
@@ -1244,6 +1258,9 @@ private final class MadeUpDisk: StorageBackend, @unchecked Sendable {
     private let lock = NSLock()
     private let capacity: Double
     private var space: Double
+    private var asks = 0
+    /// How often it was asked for its details.
+    var timesAsked: Int { lock.withLock { asks } }
     var free: Double {
         get { lock.withLock { space } }
         set { lock.withLock { space = newValue } }
@@ -1255,7 +1272,9 @@ private final class MadeUpDisk: StorageBackend, @unchecked Sendable {
     }
 
     var isDemo: Bool { false }
-    func volume() -> StorageVolume { StorageVolume(capacity: capacity, free: free, purgeable: 0, name: "Made up", format: "APFS") }
+    func volume() -> StorageVolume { StorageVolume(capacity: capacity, free: free, name: "Made up") }
+    /// A tenth of what is free, so a figure left over from an earlier reading shows.
+    func volumeDetails() -> VolumeDetails { lock.withLock { asks += 1; return VolumeDetails(reclaimable: space / 10, format: "APFS") } }
     func scan(update: @escaping @Sendable (StorageScanUpdate) -> Void) async -> StorageScanResult {
         StorageScanResult(bytes: ["apps": 100e9, "documents": 50e9])
     }

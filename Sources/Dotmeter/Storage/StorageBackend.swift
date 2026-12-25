@@ -54,9 +54,13 @@ struct StorageVolume: Sendable {
     var capacity: Double
     /// Space that is empty right now.
     var free: Double
-    /// Space macOS can reclaim on demand, on top of `free`.
-    var purgeable: Double
     var name: String
+}
+
+/// What macOS is slow to say about a volume, so it is asked apart from the rest.
+struct VolumeDetails: Sendable, Equatable {
+    /// Space macOS can reclaim on demand, on top of what is free.
+    var reclaimable: Double
     var format: String
 }
 
@@ -76,6 +80,7 @@ struct RemovalFailure: Sendable, Equatable {
 protocol StorageBackend: Sendable {
     var isDemo: Bool { get }
     func volume() -> StorageVolume
+    func volumeDetails() -> VolumeDetails
     func scan(update: @escaping @Sendable (StorageScanUpdate) -> Void) async -> StorageScanResult
     /// Deletes the given items and returns the bytes actually freed.
     func clear(_ id: String, children: [StorageChild], update: @escaping @Sendable (_ path: String, _ freed: Double) -> Void) async -> Double
@@ -140,7 +145,8 @@ struct DemoStorageBackend: StorageBackend {
         ]
     }()
 
-    func volume() -> StorageVolume { StorageVolume(capacity: 512e9, free: 154.2e9, purgeable: 0, name: "Macintosh HD", format: "APFS") }
+    func volume() -> StorageVolume { StorageVolume(capacity: 512e9, free: 154.2e9, name: "Macintosh HD") }
+    func volumeDetails() -> VolumeDetails { VolumeDetails(reclaimable: 0, format: "APFS") }
 
     func scan(update: @escaping @Sendable (StorageScanUpdate) -> Void) async -> StorageScanResult {
         let paths = [
