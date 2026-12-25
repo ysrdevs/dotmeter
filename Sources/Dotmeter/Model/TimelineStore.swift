@@ -165,8 +165,8 @@ struct TimelineEvent: Codable, Identifiable, Equatable {
 }
 
 /// The app's memory: a week of minute averages, the events inside it, and speed test results. Kept in
-/// Application Support, written every five minutes and when the app quits: what is new since the last save goes in a
-/// journal beside the file, and the file itself is written once a day (see TimelineJournal.swift).
+/// Application Support, written every five minutes and when the app quits: while it runs what is new goes in a
+/// journal beside the file, and the file itself is written once a day and at a quit (see TimelineJournal.swift).
 @MainActor
 @Observable
 final class TimelineStore {
@@ -265,14 +265,9 @@ final class TimelineStore {
             energyDays = TimelineDemo.ledger(endingWith: Self.ledger(from: made.minutes))
             return
         }
-        var position = saved.position
         if let file = saved.file {
             let cutoff = Int(Date().timeIntervalSince1970 / 60) - Self.keepMinutes
-            let recent = file.minutes.filter { $0.t >= cutoff }
-            minutes = recent
-            // The journal can only say that minutes went from the front. After the clock was set back they may not
-            // have, and then the whole file is written.
-            if !file.minutes.suffix(recent.count).allSatisfy({ $0.t >= cutoff }) { position = nil }
+            minutes = file.minutes.filter { $0.t >= cutoff }
             // Whatever was still going on when the app last quit ended then, as far as anyone can say.
             events = file.events.map { event in
                 var closed = event
@@ -286,7 +281,7 @@ final class TimelineStore {
             crashReports = file.crashReports ?? [:]
             dirty = false
         }
-        disk = saved.url.map { TimelineDisk(url: $0, position: position, unreadable: saved.unreadable) }
+        disk = saved.url.map { TimelineDisk(url: $0, position: saved.position, unreadable: saved.unreadable) }
     }
 
     // MARK: Recording
@@ -396,9 +391,13 @@ final class TimelineStore {
     /// Events stay in the order they began. Nearly always that is at the end; a crash found in a report from
     /// days ago goes where it belongs.
     func begin(_ event: TimelineEvent) {
-        events.insert(event, at: (events.lastIndex { $0.start <= event.start } ?? -1) + 1)
+        Self.place(event, in: &events)
         if events.count > Self.keepEvents { events.removeFirst(events.count - Self.keepEvents) }
         dirty = true
+    }
+
+    nonisolated static func place(_ event: TimelineEvent, in events: inout [TimelineEvent]) {
+        events.insert(event, at: (events.lastIndex { $0.start <= event.start } ?? -1) + 1)
     }
 
     func update(_ id: UUID, _ change: (inout TimelineEvent) -> Void) {
@@ -427,7 +426,7 @@ final class TimelineStore {
         recordingSince = Date()
         dirty = true
         // Nothing of what was there may stay behind in the journal.
-        save(whole: true)
+        save(afresh: true)
     }
 
     // MARK: Disk
@@ -437,11 +436,11 @@ final class TimelineStore {
         File(recordingSince: recordingSince, minutes: minutes, events: events, speedTests: speedTests, days: energyDays, crashReports: crashReports)
     }
 
-    func save(whole: Bool = false) {
+    func save(afresh: Bool = false) {
         lastSave = Date()
         guard dirty, let disk else { return }
         dirty = false
-        disk.save(file, added: added, whole: whole)
+        disk.save(file, added: added, afresh: afresh)
     }
 
     /// Synchronous, for the moment before the app exits.

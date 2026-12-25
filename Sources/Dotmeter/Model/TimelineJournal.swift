@@ -1,140 +1,109 @@
+import CryptoKit
 import Foundation
 
-// The timeline is kept in two files: the whole of it, rewritten about once a day, and beside it a journal with one
-// line for every save since. A full week is 2 MB, and writing all of it every five minutes came to 650 MB a day.
+// The timeline is kept in one whole file. Writing all of it every five minutes came to 635 MB a day for a full week, so
+// while the app runs a save adds one line to a journal beside it, and the whole file is written once a day and when
+// the app quits. After a quit there is no journal: it only matters when the app was stopped short.
 //
-// Every whole file carries a stamp of its own, and a journal opens by naming the stamp of the file it continues. A
-// journal is only ever read onto that very file. An older version of the app writes a whole file with no stamp, so
-// what the journal beside it held is passed over then, never mixed in.
+// Every whole file carries a stamp of its own, and every line of a journal names the stamp of the file it continues. A
+// line is only ever read onto that very file. An older version of the app writes a whole file with no stamp, so a
+// journal left beside it is passed over, never mixed in.
+//
+// Every line also stands by itself: it says what things are now, not how they changed, and carries a checksum. One that
+// was damaged or cut short is left out without guessing, and the ones after it still count.
 //
 // A whole file is put in place first and the journal of the one before it removed after, and whoever reads takes the
 // journal first and the whole file after. So wherever a write is cut off, and whenever a reader comes, a journal that
 // does not fit is one whose lines the new whole file already holds.
 
-/// What turns one list into another: where to take entries out, from the end backwards, then where to put new ones.
-struct ListEdit<Element> {
-    struct Entry {
-        var at: Int
-        var value: Element
-    }
+/// Something that may be from a later version, such as an event of a kind this one has not heard of: nil then, and the
+/// rest is still read.
+struct Lenient<Value: Codable>: Codable {
+    var value: Value?
 
-    var out: [Int] = []
-    var put: [Entry] = []
-
-    /// The list with the edit made, or nil when it was not made for this list.
-    func applied(to list: [Element]) -> [Element]? {
-        var list = list
-        for index in out {
-            guard list.indices.contains(index) else { return nil }
-            list.remove(at: index)
-        }
-        for entry in put {
-            guard entry.at >= 0, entry.at <= list.count else { return nil }
-            list.insert(entry.value, at: entry.at)
-        }
-        return list
-    }
+    init(_ value: Value) { self.value = value }
+    init(from decoder: Decoder) throws { value = try? Value(from: decoder) }
+    func encode(to encoder: Encoder) throws { try value?.encode(to: encoder) }
 }
 
-extension ListEdit where Element: Equatable {
-    /// Nil when nothing differs.
-    init?(from old: [Element], to new: [Element]) {
-        for change in new.difference(from: old) {
-            switch change {
-            case .remove(let offset, _, _): out.append(offset)
-            case .insert(let offset, let value, _): put.append(Entry(at: offset, value: value))
-            }
-        }
-        if out.isEmpty && put.isEmpty { return nil }
-    }
-}
-
-/// One line of the journal: everything that changed between two saves.
-struct TimelineChange<Event> {
-    /// 1 for the first line, then one more each time. A line out of turn was written by another copy of the app.
+/// One line of the journal: what is new since the save before, and whatever has changed, as it is now.
+struct TimelineChange: Codable {
+    /// The stamp of the whole file this continues.
+    var base: String
+    /// 1 for the first line, then one more each time.
     var n: Int
-    /// How many minutes went from the front, and those that came at the end.
-    var drop: Int?
     var minutes: [TimelineMinute]?
-    var events: ListEdit<Event>?
-    var speedTests: ListEdit<SpeedResult>?
-    var days: ListEdit<EnergyDay>?
+    /// Events that are new or have changed, and the ones that went.
+    var events: [Lenient<TimelineEvent>]?
+    var gone: [UUID]?
+    /// The last day of the ledger as it stands, and any that came after it.
+    var days: [EnergyDay]?
+    var speedTests: [SpeedResult]?
     var crashReports: [String: Date]?
-}
 
-extension TimelineChange {
-    /// Takes in the minutes and the events, both or neither. The minutes to drop are only counted, and taken off the
-    /// front once at the end: moving a week of them up for every line would cost more than all the rest.
-    func apply(to minutes: inout [TimelineMinute], dropped: inout Int, events: inout [Event]) -> Bool {
-        let drop = drop ?? 0, new = self.minutes ?? []
-        guard drop >= 0, dropped + drop <= minutes.count + new.count,
-              let next = self.events.map({ $0.applied(to: events) }) ?? events else { return false }
-        minutes += new
-        dropped += drop
-        events = next
-        return true
+    func apply(to minutes: inout [TimelineMinute], events: inout [TimelineEvent]) {
+        minutes += self.minutes ?? []
+        if let gone { events.removeAll { gone.contains($0.id) } }
+        for event in (self.events ?? []).compactMap(\.value) {
+            if let index = events.lastIndex(where: { $0.id == event.id }) { events[index] = event } else { TimelineStore.place(event, in: &events) }
+        }
     }
 }
 
-extension ListEdit.Entry: Encodable where Element: Encodable {}
-extension ListEdit.Entry: Decodable where Element: Decodable {}
-extension ListEdit: Encodable where Element: Encodable {}
-extension ListEdit: Decodable where Element: Decodable {}
-extension TimelineChange: Encodable where Event: Encodable {}
-extension TimelineChange: Decodable where Event: Decodable {}
-
-/// The journal as it was found.
-struct TimelineJournal {
-    private struct Head: Codable {
-        /// The stamp of the whole file this continues.
-        var base: String
-    }
-
+enum TimelineJournal {
     static func url(for base: URL) -> URL { base.appendingPathExtension("journal") }
 
-    static func head(_ stamp: String) throws -> Data { try JSONEncoder().encode(Head(base: stamp)) + [0x0A] }
+    /// What a line opens with: sixteen digits of a checksum, and a space.
+    private static func checksum(_ json: Data) -> Data {
+        Data((SHA256.hash(data: json).prefix(8).map { String(format: "%02x", $0) }.joined() + " ").utf8)
+    }
 
-    /// Goes through the changes that belong to the file with this stamp, in order, up to the first line that is cut
-    /// short, does not read or does not fit. Returns how many were taken, or nil if anything was left over: then
-    /// nothing may be written after it.
-    static func replay<Event: Decodable>(_ data: Data, onto stamp: String?, _ take: (TimelineChange<Event>) -> Bool) -> Int? {
+    static func line(_ change: TimelineChange) throws -> Data {
+        let json = try JSONEncoder().encode(change)
+        return checksum(json) + json + [0x0A]
+    }
+
+    /// Hands over the changes that belong to the file with this stamp, in order. Returns the number of the last, or
+    /// nil if any line had to be left out or is missing: then nothing is to be written after them.
+    static func replay(_ data: Data, onto stamp: String?, _ take: (TimelineChange) -> Void) -> Int? {
         var lines = data.split(separator: 0x0A, omittingEmptySubsequences: false)
-        // What follows the last line's end: nothing, unless that line was cut.
-        let whole = lines.popLast()?.isEmpty == true
+        // Nothing follows the end of the last line, unless it was cut.
+        var last = 0, clean = lines.last?.isEmpty == true
+        if clean { lines.removeLast() }
         let decoder = JSONDecoder()
-        guard let first = lines.first, let head = try? decoder.decode(Head.self, from: first), head.base == stamp else { return nil }
-        var count = 0
-        for line in lines.dropFirst() {
-            guard let change = try? decoder.decode(TimelineChange<Event>.self, from: line), change.n == count + 1, take(change) else { return nil }
-            count += 1
+        for line in lines {
+            let json = Data(line.dropFirst(17))
+            guard line.prefix(17) == checksum(json), let change = try? decoder.decode(TimelineChange.self, from: json),
+                  change.base == stamp, change.n > last else {
+                clean = false
+                continue
+            }
+            if change.n != last + 1 { clean = false }
+            take(change)
+            last = change.n
         }
-        return whole ? count : nil
+        return clean ? last : nil
     }
 }
 
 extension TimelineStore.File {
-    /// Takes in what the journal holds.
-    mutating func replay(_ data: Data) -> Int? {
-        var dropped = 0
-        defer { minutes.removeFirst(dropped) }
-        return TimelineJournal.replay(data, onto: stamp) { (change: TimelineChange<TimelineEvent>) in
-            // The whole line fits, or none of it is used.
-            guard let speedTests = change.speedTests.map({ $0.applied(to: self.speedTests) }) ?? speedTests,
-                  let days = change.days.map({ $0.applied(to: self.days ?? []) }) ?? (days ?? []),
-                  change.apply(to: &minutes, dropped: &dropped, events: &events) else { return false }
-            self.speedTests = speedTests
-            self.days = days
-            crashReports = change.crashReports ?? crashReports
-            return true
+    mutating func take(_ change: TimelineChange) {
+        change.apply(to: &minutes, events: &events)
+        var days = days ?? []
+        for day in change.days ?? [] {
+            if days.last?.day == day.day { days[days.count - 1] = day } else { days.append(day) }
         }
+        self.days = days
+        speedTests = change.speedTests ?? speedTests
+        crashReports = change.crashReports ?? crashReports
     }
 }
 
 /// Writes the timeline's two files, off the main thread and one save at a time.
 ///
 /// A line is only added to a journal this copy of the app has read to its end or begun itself, beside the very file
-/// it read or wrote. Anything else on the disk (another copy at work on the same file, an older version, a line cut
-/// short, a write that failed) and the whole file is written instead, as every save used to be.
+/// it read or wrote. Anything else on the disk (another copy at work on the same file, an older version, a line left
+/// out, a write that failed) and the whole file is written instead, as every save used to be.
 final class TimelineDisk: @unchecked Sendable {
     /// Which file a path leads to, so that one put in its place is noticed.
     struct Identity: Equatable {
@@ -159,14 +128,12 @@ final class TimelineDisk: @unchecked Sendable {
 
     /// What is on the disk, as far as this copy of the app knows, and what the next line continues from.
     struct Position {
-        var stamp: String
         var base: Identity
         /// Nil before the first line: there is no journal then.
         var journal: Identity?
         var lines = 0
         /// The timeline as the two files hold it, but for the minutes, of which there are too many to keep twice.
         var kept: TimelineStore.File
-        var minutes: Int
         /// How many minutes the store had ever added when this was written.
         var added = 0
     }
@@ -180,62 +147,68 @@ final class TimelineDisk: @unchecked Sendable {
     private let queue = DispatchQueue(label: App.bundleID + ".timeline", qos: .utility)
     /// Nil when only a whole file will do.
     private var position: Position?
-    /// The file that was there but could not be read. It is moved aside before anything is written in its place.
-    private var unreadable: Bool
+    /// Files that were there but could not be read. They are moved aside before anything is written in their place.
+    private var unreadable: [URL]
     private var behind = false
 
-    init(url: URL, position: Position?, unreadable: Bool) {
+    init(url: URL, position: Position?, unreadable: [URL]) {
         self.url = url
         self.position = position
         self.unreadable = unreadable
     }
 
-    /// `added` counts every minute the store has ever added. `whole` leaves nothing of what was there before.
-    func save(_ file: TimelineStore.File, added: Int, whole: Bool = false) {
-        queue.async { self.write(file, added: added, whole: whole, leaving: false) }
+    /// `added` counts every minute the store has ever added. `afresh` leaves nothing of what was there before.
+    func save(_ file: TimelineStore.File, added: Int, afresh: Bool = false) {
+        queue.async { self.write(file, added: added, afresh: afresh) }
     }
 
-    /// For the moment before the app exits: waits for a save that is under way, then adds only what is new.
+    /// For the moment before the app exits: waits for a save that is under way, and leaves everything in the whole
+    /// file, where any version of the app finds it.
     func saveNow(_ file: TimelineStore.File, added: Int, dirty: Bool) {
-        queue.sync { if dirty || behind { write(file, added: added, whole: false, leaving: true) } }
+        queue.sync { if dirty || behind || position?.journal != nil { write(file, added: added, leaving: true) } }
     }
 
     func wait() { queue.sync {} }
 
-    private func write(_ file: TimelineStore.File, added: Int, whole: Bool, leaving: Bool) {
-        if whole { position = nil }
+    private func write(_ file: TimelineStore.File, added: Int, afresh: Bool = false, leaving: Bool = false) {
+        if afresh { position = nil }
+        // The line comes first even when the whole file is due: it is safe at once, and may fit on a disk that has no
+        // room for the rest.
+        let line = append(file, added: added)
         let due = position.map { position in
             let age = Date().timeIntervalSince1970 - Double(position.base.seconds)
-            return (position.journal?.size ?? 0) > Int64(Self.journalLimit) || (!leaving && !(0...Self.wholeEvery).contains(age))
+            return leaving || !(0...Self.wholeEvery).contains(age) || (position.journal?.size ?? 0) > Int64(Self.journalLimit)
         } ?? true
-        // A whole file that is due but does not fit on the disk can wait; a line may still fit.
-        behind = !((!due && append(file, added: added)) || writeWhole(file, added: added) || append(file, added: added))
+        behind = !((due && writeWhole(file, added: added)) || line)
     }
 
     // MARK: A line
 
     private func append(_ file: TimelineStore.File, added: Int) -> Bool {
-        guard var next = position else { return false }
+        guard var next = position, let stamp = next.kept.stamp else { return false }
         // Whatever goes wrong from here on, the journal is not to be added to again.
         position = nil
-        let fresh = added - next.added, drop = next.minutes + fresh - file.minutes.count
-        guard fresh >= 0, fresh <= file.minutes.count, drop >= 0, file.recordingSince == next.kept.recordingSince,
-              Identity(at: url) == next.base else { return false }
-        var change = TimelineChange<TimelineEvent>(n: next.lines + 1)
-        change.drop = drop > 0 ? drop : nil
-        change.minutes = fresh > 0 ? Array(file.minutes.suffix(fresh)) : nil
-        change.events = ListEdit(from: next.kept.events, to: file.events)
-        change.speedTests = ListEdit(from: next.kept.speedTests, to: file.speedTests)
-        change.days = ListEdit(from: next.kept.days ?? [], to: file.days ?? [])
-        change.crashReports = file.crashReports == next.kept.crashReports ? nil : file.crashReports
-        guard var line = try? JSONEncoder().encode(change) else { return false }
-        line.append(0x0A)
+        let fresh = added - next.added
+        guard fresh >= 0, fresh <= file.minutes.count, Identity(at: url) == next.base else { return false }
+
+        let kept = next.kept, before = Dictionary(kept.events.map { ($0.id, $0) }, uniquingKeysWith: { $1 }), now = Set(file.events.map(\.id))
+        var change = TimelineChange(base: stamp, n: next.lines + 1)
+        if fresh > 0 { change.minutes = Array(file.minutes.suffix(fresh)) }
+        let events = file.events.filter { before[$0.id] != $0 }, gone = kept.events.map(\.id).filter { !now.contains($0) }
+        if !events.isEmpty { change.events = events.map(Lenient.init) }
+        if !gone.isEmpty { change.gone = gone }
+        if file.days != kept.days { change.days = Array((file.days ?? []).dropFirst(max((kept.days?.count ?? 0) - 1, 0))) }
+        if file.speedTests != kept.speedTests { change.speedTests = file.speedTests }
+        if file.crashReports != kept.crashReports { change.crashReports = file.crashReports }
+
+        // Taken in as a reader will, the line has to give what the store holds.
+        next.kept.take(change)
+        next.kept.minutes = file.minutes
+        var wanted = file
+        wanted.stamp = stamp
+        guard next.kept == wanted, let line = try? TimelineJournal.line(change) else { return false }
 
         // The first line makes the journal, and one that is already there is somebody else's.
-        if next.journal == nil {
-            guard let head = try? TimelineJournal.head(next.stamp) else { return false }
-            line = head + line
-        }
         let journal = open(TimelineJournal.url(for: url).path, O_WRONLY | O_APPEND | (next.journal == nil ? O_CREAT | O_EXCL : 0), 0o644)
         guard journal >= 0 else { return false }
         defer { close(journal) }
@@ -243,12 +216,13 @@ final class TimelineDisk: @unchecked Sendable {
         guard fstat(journal, &info) == 0, next.journal == nil || Identity(info) == next.journal,
               line.withUnsafeBytes({ Darwin.write(journal, $0.baseAddress, $0.count) }) == line.count else { return false }
         // Handed to the drive now rather than when macOS gets round to it, which costs a fortieth of a millisecond.
-        // What the drive still has in its own cache a power cut can take, but only from the end, and a line cut short
-        // is seen when it is read: so there is no waiting for the cache to be emptied.
+        // What the drive still has in its own cache a power cut can take, but a line that did not arrive whole is seen
+        // when it is read: so there is no waiting for the cache to be emptied.
         guard fsync(journal) == 0, fstat(journal, &info) == 0 else { return false }
         next.journal = Identity(info)
         next.lines += 1
-        next.keep(file, added: added)
+        next.added = added
+        next.kept.minutes = []
         position = next
         return true
     }
@@ -257,58 +231,64 @@ final class TimelineDisk: @unchecked Sendable {
 
     private func writeWhole(_ file: TimelineStore.File, added: Int) -> Bool {
         var file = file
-        let stamp = UUID().uuidString
-        file.stamp = stamp
+        file.stamp = UUID().uuidString
         let manager = FileManager.default
         try? manager.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        removeLeftovers()
         guard let data = try? JSONEncoder().encode(file) else { return false }
 
         // Written beside the old one and then put in its place. The name is this process's own, so two copies never
-        // write into one file.
+        // write into one file, and the lock says that somebody is still at it.
         let new = url.appendingPathExtension("new-\(getpid())")
-        defer { unlink(new.path) }
-        guard (try? data.write(to: new)) != nil else { return false }
-        if let mode = (try? manager.attributesOfItem(atPath: url.path))?[.posixPermissions] as? NSNumber { chmod(new.path, mode.uint16Value) }
-        let handle = open(new.path, O_RDONLY)
+        let handle = open(new.path, O_WRONLY | O_CREAT | O_EXCL, 0o644)
         guard handle >= 0 else { return false }
         defer { close(handle) }
+        defer { unlink(new.path) }
+        flock(handle, LOCK_EX | LOCK_NB)
+        guard (try? FileHandle(fileDescriptor: handle, closeOnDealloc: false).write(contentsOf: data)) != nil else { return false }
+        // It keeps the permissions of the file it follows, unless those are why that one could not be read.
+        var info = stat()
+        if !unreadable.contains(url), stat(url.path, &info) == 0 { fchmod(handle, info.st_mode & 0o777) }
         // The contents have to reach the drive before the new name does, or a power cut could leave the name on an
         // empty file with the old one and its journal gone. fsync alone does not order what the drive holds in its
         // own cache; the barrier does, without waiting for the cache to be emptied.
-        guard fcntl(handle, F_BARRIERFSYNC) == 0 || fsync(handle) == 0 else { return false }
-        var info = stat()
-        guard fstat(handle, &info) == 0, setAsideUnreadable(), rename(new.path, url.path) == 0 else { return false }
+        guard fcntl(handle, F_BARRIERFSYNC) == 0 || fsync(handle) == 0, fstat(handle, &info) == 0,
+              setAsideUnreadable(), rename(new.path, url.path) == 0 else { return false }
+        // And the new name before the old journal goes.
+        if fcntl(handle, F_BARRIERFSYNC) != 0 { fsync(handle) }
         unlink(TimelineJournal.url(for: url).path)
-        position = Position(stamp: stamp, base: Identity(info), kept: file, minutes: 0)
-        position?.keep(file, added: added)
+        file.minutes = []
+        position = Position(base: Identity(info), kept: file, added: added)
         return true
+    }
+
+    /// Whole files that were never finished, because the app was killed while it wrote one. One that is locked is
+    /// being written by another copy of the app, and one under a minute old may be about to be locked.
+    private func removeLeftovers() {
+        let folder = url.deletingLastPathComponent().path, prefix = url.lastPathComponent + ".new-"
+        for name in (try? FileManager.default.contentsOfDirectory(atPath: folder)) ?? [] where name.hasPrefix(prefix) && Int32(name.dropFirst(prefix.count)) != nil {
+            let path = folder + "/" + name, handle = open(path, O_RDONLY | O_NOFOLLOW)
+            guard handle >= 0 else { continue }
+            var info = stat()
+            if fstat(handle, &info) == 0, Date().timeIntervalSince1970 - Double(info.st_mtimespec.tv_sec) > 60, flock(handle, LOCK_EX | LOCK_NB) == 0 { unlink(path) }
+            close(handle)
+        }
     }
 
     /// A timeline that is there but cannot be read (damaged, or from a later version) may still hold years of the
     /// energy ledger. It is never written over: it gets another name, and so does its journal, first, so that the two
     /// are not parted. If that cannot be done nothing is written at all.
     private func setAsideUnreadable() -> Bool {
-        guard unreadable else { return true }
-        let manager = FileManager.default
         let stamp = DateFormatter()
         stamp.locale = Locale(identifier: "en_US_POSIX")
         stamp.dateFormat = "yyyyMMdd-HHmmss"
         let aside = url.appendingPathExtension("unreadable-" + stamp.string(from: Date()))
-        for (from, to) in [(TimelineJournal.url(for: url), TimelineJournal.url(for: aside)), (url, aside)] where manager.fileExists(atPath: from.path) {
+        for file in unreadable where FileManager.default.fileExists(atPath: file.path) {
             // Refuses when the name is taken.
-            guard (try? manager.moveItem(at: from, to: to)) != nil else { return false }
+            guard (try? FileManager.default.moveItem(at: file, to: file == url ? aside : TimelineJournal.url(for: aside))) != nil else { return false }
         }
-        unreadable = false
+        unreadable = []
         return true
-    }
-}
-
-extension TimelineDisk.Position {
-    mutating func keep(_ file: TimelineStore.File, added: Int) {
-        kept = file
-        kept.minutes = []
-        minutes = file.minutes.count
-        self.added = added
     }
 }
 
@@ -319,7 +299,8 @@ extension TimelineStore {
         var file: File?
         /// Where the next line goes. Nil when the next save has to be a whole file.
         var position: TimelineDisk.Position?
-        var unreadable = false
+        /// Files that are there and could not be read.
+        var unreadable: [URL] = []
 
         init() {}
 
@@ -330,18 +311,23 @@ extension TimelineStore {
             let journalFile = TimelineDisk.Identity(at: journalURL), journal = try? Data(contentsOf: journalURL)
             guard let base = TimelineDisk.Identity(at: url) else {
                 // Not there is a fresh start. Anything else is a file that may yet be readable another day.
-                unreadable = errno != ENOENT
+                if errno != ENOENT { unreadable = [journalURL, url] }
                 return
             }
             guard let data = try? Data(contentsOf: url), var file = try? JSONDecoder().decode(File.self, from: data) else {
-                unreadable = true
+                unreadable = [journalURL, url]
                 return
             }
-            let lines = journal.map { file.replay($0) } ?? (journalFile == nil ? 0 : nil)
-            if let stamp = file.stamp, let lines {
-                position = TimelineDisk.Position(stamp: stamp, base: base, journal: journalFile, lines: lines, kept: file, minutes: 0)
-                position?.keep(file, added: 0)
+            if let journal {
+                if let lines = TimelineJournal.replay(journal, onto: file.stamp, { file.take($0) }), file.stamp != nil {
+                    position = TimelineDisk.Position(base: base, journal: journalFile, lines: lines, kept: file)
+                }
+            } else if journalFile != nil {
+                unreadable = [journalURL]
+            } else if file.stamp != nil {
+                position = TimelineDisk.Position(base: base, kept: file)
             }
+            position?.kept.minutes = []
             self.file = file
         }
     }

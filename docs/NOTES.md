@@ -310,7 +310,7 @@ Power notes:
 
 Timeline notes:
 
-- One record a minute (averages, plus the peak processor load), a week kept, in `~/Library/Application Support/Dotmeter/timeline.json`, about two megabytes. What is new is written every five minutes and when the app quits, including when it is ended by a signal: a line in `timeline.json.journal` beside it, and the whole file once a day (see "The timeline on disk").
+- One record a minute (averages, plus the peak processor load), a week kept, in `~/Library/Application Support/Dotmeter/timeline.json`, about two megabytes. What is new is written every five minutes and when the app quits, including when it is ended by a signal: a line in `timeline.json.journal` beside it while the app runs, and the whole file once a day and at quit (see "The timeline on disk").
 - Events come from the same readings as everything else. In the background the process list is read every thirty seconds, so "what was on top" can be that old.
 - Nothing is recorded while Dotmeter is not running, and the page says how much of each day it has.
 
@@ -397,21 +397,25 @@ A timeline store is only ever made from a file that has been read, never empty w
 
 ### The timeline on disk
 
-Every save used to write the whole timeline: 640 MB a day for a full week and five years of the energy ledger. Now the whole file is written about once a day, and each save in between adds one line to a journal beside it (`TimelineJournal.swift`).
+Every save used to write the whole timeline: 635 MB a day for a full week and five years of the energy ledger. Now the whole file is written once a day and when the app quits, and each save in between adds one line to a journal beside it (`TimelineJournal.swift`).
 
 | A full week and five years of the ledger | Before | After |
 | --- | --- | --- |
-| Reaching the disk in a day of 288 saves | 640 MB | 5.5 MB |
-| CPU for a save, and for the one at quit | 31 ms | 0.18 ms |
-| The same on the efficiency cores | 102 ms | 0.57 ms |
-| Reading it at launch, off the main thread | 35 ms | 34 ms, or 43 ms with a full day's journal |
+| Reaching the disk in a day of 288 saves | 635 MB | 5 to 10 MB |
+| CPU for a save | 31 ms | 0.29 ms |
+| The same on the efficiency cores | 141 ms | 1.0 ms |
+| CPU for the save at quit, and the daily one | 31 ms | 30 ms |
+| Reading it at launch | 35 ms | 34 ms, or 44 ms after a crash with a full day's journal |
 
-(The day was simulated by driving the store; bytes are the process's own `ri_diskio_byteswritten`.)
+(The day was simulated by driving the store; bytes are the process's own `ri_diskio_byteswritten`, which moves with how busy the disk is.)
 
-- **Which journal belongs to which file.** Every whole file has a stamp of its own and the journal's first line names it. Any other journal is not read. A version from before the journal reads the whole file, loses at most what the journal held since, and writes a file without a stamp, so the journal it left behind is never mixed into it later.
-- **A line is added only where this copy of the app left off**: the same whole file and the same journal, by file number, size and date. Otherwise (a second copy of the app on the same file, a line cut short, a failed write) the whole file is written, as before. Of two copies the last to save wins, also as before.
-- **Reading** stops at the first line that is cut short, damaged or out of turn. A damaged byte in the journal can therefore cost the rest of that day, never the whole file. Readers take the journal first and the file second, so a file replaced in between already holds what the journal did.
-- **Flushing.** A new whole file is pushed to the drive with a barrier (`F_BARRIERFSYNC`) before it takes the old one's name, since `fsync` alone does not order what the drive keeps in its own cache. A line gets an `fsync`. Neither waits for the drive's cache to be emptied, so a power cut can take the last lines, but not leave a wrong file.
+- **Which journal belongs to which file.** Every whole file has a stamp of its own and every line of a journal names it. A line that names another file is not read.
+- **Going back to an older version.** After a quit there is no journal, and a version from before it finds everything in the whole file. After a crash or a power cut that version misses what the journal held, at most a day; it writes a file without a stamp, so the journal it left behind is never mixed into it later.
+- **A line is added only where this copy of the app left off**: the same whole file and the same journal, by file number, size and date. Otherwise (a second copy of the app on the same file, a line that was damaged or cut short, a failed write) the whole file is written, as before. Of two copies the last to save wins, also as before.
+- **Damage.** Every line carries a checksum and says what things are, not how they changed. So a line that was damaged or cut short is left out, with the five minutes it held, and the ones after it still count. The next save is then a whole file. Readers take the journal first and the file second, so a file replaced in between already holds what the journal did.
+- **The clock.** The whole file is due when its date is a day old, or in the future because the clock was set back. A line goes by its number, never by the time.
+- **Flushing.** A new whole file is pushed to the drive with a barrier (`F_BARRIERFSYNC`) before it takes the old one's name, since `fsync` alone does not order what the drive keeps in its own cache, and once more before the old journal goes. A line gets an `fsync`. Neither waits for the drive's cache to be emptied, so a power cut can take the last lines, but not leave a wrong file. The test plays through every order the two files can have reached the drive in; a real power cut has not been tried.
+- **A file left half written** by a copy of the app that was killed (`timeline.json.new-<pid>`) goes when the next whole file is written, unless it is under a minute old or locked, which means another copy is still writing it.
 - **A file that cannot be read** is moved aside as `timeline.json.unreadable-<date>`, with its journal, before a new one is written. It used to be written over, years of the ledger with it. The app does not say so anywhere yet, and Clear history leaves such a file where it is.
 
 ### A second round
@@ -500,7 +504,7 @@ $BIN --self-test command         # the command's words and JSON shapes, the AI s
 $BIN --self-test watch           # crash report headers from fixtures, coalescing, the microphone rules on a fake source, one live read
 $BIN --self-test health          # the SMART decoder on a made-up log, accessories from made-up entries, the low-battery event, one live read
 $BIN --self-test launch          # what is read on other threads at launch is all there when first used, and a save at that moment loses nothing
-$BIN --self-test timeline        # the timeline's file and journal: a random day read back, cut everywhere, mixed up, damaged, shared (about 10 s)
+$BIN --self-test timeline        # the timeline's file and journal: a random day read back, cut and damaged at every byte, mixed up, shared, the clock moved, the disk states a power cut can leave (about 10 s)
 $BIN status                      # the command itself: any of status, cpu, graphics, memory, thermals, network, power, storage, apps, usb, timeline
 $BIN --bench-draw                # wall and CPU time per bar redraw, per pixel format
 $BIN --scan-test /Applications   # time the disk walker on one folder

@@ -28,11 +28,6 @@ struct RecordedWeek {
         var stamp: String?
     }
 
-    private struct Lenient<Value: Decodable>: Decodable {
-        var value: Value?
-        init(from decoder: Decoder) throws { value = try? Value(from: decoder) }
-    }
-
     /// Debug: DOTMETER_TIMELINE_DEMO=1 gives the made-up week the app shows under the same switch.
     static func load(from url: URL? = RecordedWeek.url, demo: Bool = ProcessInfo.processInfo.environment["DOTMETER_TIMELINE_DEMO"] == "1") -> RecordedWeek {
         if demo {
@@ -42,12 +37,9 @@ struct RecordedWeek {
         // The journal first: if the app writes a new file in between, that file holds what the journal did.
         let journal = url.flatMap { try? Data(contentsOf: TimelineJournal.url(for: $0)) }
         guard let url, let data = try? Data(contentsOf: url), let file = try? JSONDecoder().decode(File.self, from: data) else { return RecordedWeek() }
-        var minutes = file.minutes ?? [], events = file.events ?? [], dropped = 0
-        if let journal {
-            _ = TimelineJournal.replay(journal, onto: file.stamp) { $0.apply(to: &minutes, dropped: &dropped, events: &events) }
-            minutes.removeFirst(dropped)
-        }
-        return RecordedWeek(minutes: minutes, events: events.compactMap(\.value), recordingSince: file.recordingSince, lastMinute: minutes.last?.date, found: true)
+        var minutes = file.minutes ?? [], events = (file.events ?? []).compactMap(\.value)
+        if let journal { _ = TimelineJournal.replay(journal, onto: file.stamp) { $0.apply(to: &minutes, events: &events) } }
+        return RecordedWeek(minutes: minutes, events: events, recordingSince: file.recordingSince, lastMinute: minutes.last?.date, found: true)
     }
 
     // MARK: A stretch of it
