@@ -437,6 +437,8 @@ enum DebugTools {
             await updateSelfTest()
         case "wall":
             await wallSelfTest(models: models)
+        case "windows":
+            await windowsSelfTest(models: models)
         case "floating":
             await floatingSelfTest(models: models)
         case "card":
@@ -451,8 +453,6 @@ enum DebugTools {
             await watchSelfTest(models: models)
         case "health":
             await healthSelfTest(models: models)
-        case "windows":
-            await windowsSelfTest(models: models)
         default:
             print("unknown self-test: \(name)")
         }
