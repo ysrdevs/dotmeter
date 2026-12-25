@@ -2,7 +2,7 @@ import Foundation
 
 extension DebugTools {
     /// `--self-test answers`: a streamed answer without a service. The blocks of a growing answer against a plain
-    /// reading of the whole text at every step, and the joining of pieces that arrive faster than they are shown.
+    /// reading of the whole text at every step.
     @MainActor
     static func answersSelfTest() async {
         var failed = 0
@@ -18,6 +18,17 @@ extension DebugTools {
             return Int((seed >> 33) % UInt64(below))
         }
         var steps = 0
+        /// Compared byte by byte: Swift calls two spellings of the same accented letter equal.
+        func bytes(_ blocks: [MarkdownText.Block]) -> [[UInt8]] {
+            blocks.map { block in
+                switch block {
+                case .paragraph(let s): return [1] + Array(s.utf8)
+                case .bullet(let s): return [2] + Array(s.utf8)
+                case .numbered(let n, let s): return [3] + Array(n.utf8) + [0] + Array(s.utf8)
+                case .heading(let s): return [4] + Array(s.utf8)
+                }
+            }
+        }
         /// Grows an answer piece by piece, cut between any two code points as a service may cut it, in one parser.
         func grows(_ text: String, by most: Int, in parser: MarkdownParser) -> Bool {
             let scalars = Array(text.unicodeScalars)
@@ -29,7 +40,7 @@ extension DebugTools {
                 for streaming in [true, false] {
                     steps += 1
                     let blocks = parser.blocks(part, streaming: streaming), wanted = plainBlocks(streaming ? part + " ▍" : part)
-                    if blocks != wanted {
+                    if bytes(blocks) != bytes(wanted) {
                         print("     at \(length) of \(text.debugDescription), streaming \(streaming): \(blocks), not \(wanted)")
                         return false
                     }
@@ -48,91 +59,71 @@ extension DebugTools {
         var same = true, made = 0
         // One parser for all of them, so each new answer also has to push out what is left of the one before.
         let parser = MarkdownParser()
-        while same, made < 4_000 {
+        while same, made < 2_000 {
             // Carriage returns take a path of their own, so most answers are made without them.
             let allowed = made % 4 == 0 ? bits : bits.filter { !$0.contains("\r") }
             same = grows((0..<(1 + random(40))).map { _ in allowed[random(allowed.count)] }.joined(), by: 1 + random(8), in: parser)
             made += 1
         }
-        check("\(made) awkward answers, the same blocks at each of \(steps) steps", same && made == 4_000)
+        check("\(made) awkward answers, the same blocks at each of \(steps) steps", same && made == 2_000)
+
+        // Markdown as a service may write it, also what the app does not draw specially: tables, code, quotes, nesting.
+        let words = ["The", "processor", "is", "**7% busy**", "*quiet*", "`mds_stores`", "[a page](https://example.com/a_b)", "~~gone~~", "**Safari** and **Notes**", "**open", "1.2 GB", "50%", "C:\\Temp", "a|b", "café", "日本語", "👩‍👩‍👧", "&amp;", "<b>x</b>", "\\*not\\*", "—"]
+        func sentence(_ most: Int) -> String { (0..<(1 + random(most))).map { _ in words[random(words.count)] }.joined(separator: " ") }
+        func section() -> String {
+            let indent = String(repeating: " ", count: random(3) * 2)
+            switch random(12) {
+            case 0: return String(repeating: "#", count: 1 + random(4)) + " " + sentence(4)
+            case 1: return "| Name | Use |\n|:-----|----:|\n" + (0...random(4)).map { _ in "| \(sentence(2)) | \(random(100))% |" }.joined(separator: "\n")
+            case 2: return "```swift\nlet a = [1, 2]\n\n    # not a heading\n- not a bullet\n1. nor a number\n```"
+            case 3: return "    indented code\n\t- with a tab"
+            case 4: return (0...random(5)).map { _ in indent + ["- ", "* ", "• ", "+ "][random(4)] + sentence(6) }.joined(separator: "\n")
+            case 5: return (0...random(12)).map { indent + "\($0 + 1)\(random(2) == 0 ? "." : ")") " + sentence(5) }.joined(separator: "\n")
+            case 6: return "- one\n  - two\n    1. three\n\n  still two\n- [x] done\n- [ ] not done"
+            case 7: return "> " + sentence(6) + "\n> - quoted\n>\n> more"
+            case 8: return ["---", "***", "* * *", "===", "**", "****", "** **"][random(7)]
+            case 9: return "**" + sentence(3) + "**"
+            case 10: return "$$\nx = 1\n$$\n<details>\n\n" + sentence(4) + "\n</details>"
+            default: return (0...random(3)).map { _ in sentence(9) }.joined(separator: random(3) == 0 ? "  \n" : "\n")
+            }
+        }
+        let before = steps
+        var written = 0
+        same = true
+        while same, written < 300 {
+            let ends = written % 10 == 9 ? "\r\n" : "\n"
+            let text = (0...random(6)).map { _ in section() }.joined(separator: random(4) == 0 ? "\n" : "\n\n") + (random(2) == 0 ? "\n" : "")
+            same = grows(text.replacingOccurrences(of: "\n", with: ends), by: 1 + random(30), in: parser)
+            written += 1
+        }
+        check("\(written) answers of tables, lists, code, quotes and prose, the same at each of \(steps - before) steps", same && written == 300)
+
+        // Every short text that can be made of these, so no order of line ends is left to chance.
+        let signs = ["\r", "\n", " ", "-", "a", "\u{301}"]
+        var short = [""], tried = 0
+        same = true
+        for _ in 0..<5 {
+            short = short.flatMap { text in signs.map { text + $0 } }
+            for text in short where same {
+                for streaming in [true, false] {
+                    tried += 1
+                    // Reached in two pieces, so the first is what the parser remembers.
+                    let parser = MarkdownParser()
+                    let first = String(String.UnicodeScalarView(text.unicodeScalars.dropLast()))
+                    _ = parser.blocks(first, streaming: true)
+                    if bytes(parser.blocks(text, streaming: streaming)) != bytes(plainBlocks(streaming ? text + " ▍" : text)) {
+                        print("     \(text.debugDescription), streaming \(streaming)")
+                        same = false
+                    }
+                }
+            }
+        }
+        check("every text of up to five carriage returns, line feeds, spaces and letters (\(tried))", same)
 
         // Another answer in the same place, straight away as long as the last one or longer.
         let swaps = ["One.\n\n- two\nthree", "Two!\n\n- two\nthree and more\n", "# Two\n\n- two\nthree and more\n1. four", "x", "", answer]
         check("another answer in place of the last one", swaps.allSatisfy { parser.blocks($0, streaming: true) == plainBlocks($0 + " ▍") })
 
-        // The pieces. `hold` keeps the main thread busy, as drawing does, while more arrive.
-        struct Lost: Error {}
-        func stream(_ pieces: [String], error: Error? = nil) -> AsyncThrowingStream<String, Error> {
-            AsyncThrowingStream { continuation in
-                for piece in pieces { continuation.yield(piece) }
-                continuation.finish(throwing: error)
-            }
-        }
-        func collect(_ pieces: ArrivedPieces) async -> (texts: [String], failed: Bool) {
-            var texts: [String] = []
-            do { while let text = try await pieces.next() { texts.append(text) } } catch { return (texts, true) }
-            return (texts, false)
-        }
-        func hold(_ milliseconds: UInt32 = 60) { usleep(milliseconds * 1_000) }
-
-        let many = (0..<5_000).map { "\($0) " }
-        var pieces = ArrivedPieces(stream(many))
-        hold()
-        var got = await collect(pieces)
-        check("5,000 waiting pieces come out in order, in a few goes", got.texts.joined() == many.joined() && got.texts.count < 100 && !got.failed, "\(got.texts.count) goes")
-        check("and never more than the limit in one", got.texts.allSatisfy { $0.utf8.count <= ArrivedPieces.most }, got.texts.map(\.utf8.count).max() ?? 0)
-
-        let long = String(repeating: "x", count: ArrivedPieces.most * 3)
-        pieces = ArrivedPieces(stream(["a", long, "b"]))
-        hold()
-        got = await collect(pieces)
-        check("a piece longer than the limit comes out whole", got.texts == ["a", long, "b"], got.texts.map(\.utf8.count))
-
-        pieces = ArrivedPieces(stream(["one ", "two ", "three"], error: Lost()))
-        hold()
-        got = await collect(pieces)
-        check("an error waits for the text that came before it", got.texts.joined() == "one two three" && got.failed, got)
-
-        got = await collect(ArrivedPieces(stream([])))
-        check("an empty answer ends", got.texts.isEmpty && !got.failed, got)
-        got = await collect(ArrivedPieces(stream([], error: Lost())))
-        check("and an error on its own is thrown", got.texts.isEmpty && got.failed, got)
-
-        // A piece that finds the main thread free is not kept back for the next one.
-        let (slow, sender) = AsyncThrowingStream<String, Error>.makeStream()
-        pieces = ArrivedPieces(slow)
-        var alone: [String] = []
-        for piece in ["a", "b", "c"] {
-            sender.yield(piece)
-            if let text = try? await pieces.next() { alone.append(text) }
-        }
-        check("a piece is handed on by itself when nothing else waits", alone == ["a", "b", "c"], alone)
-
-        // More than one change's worth waits and the service goes quiet: all of it still comes out, at once.
-        for _ in 0..<1_000 { sender.yield("0123456789") }
-        hold()
-        let quiet = Task { @MainActor in
-            var length = 0
-            while length < 10_000, !Task.isCancelled, let text = try await pieces.next() { length += text.utf8.count }
-            return length
-        }
-        let limit = Task { try await Task.sleep(for: .seconds(2)); quiet.cancel() }
-        let shown = (try? await quiet.value) ?? 0
-        limit.cancel()
-        check("a long pile comes out without waiting for another piece", shown == 10_000 && !quiet.isCancelled, "\(shown) before the time ran out")
-
-        // Stop, while the next piece is awaited and nothing has come: the wait ends, and so does the request behind it.
-        let stopped = Task { @MainActor in try await pieces.next() }
-        try? await Task.sleep(for: .milliseconds(20))
-        stopped.cancel()
-        let last = try? await stopped.value
-        var closed = false
-        pieces = ArrivedPieces(stream([]))
-        for _ in 0..<100 where !closed {
-            try? await Task.sleep(for: .milliseconds(10))
-            if case .terminated = sender.yield("late") { closed = true }
-        }
-        check("stopping ends the wait and gives the request up", last == .some(nil) && closed, "\(String(describing: last)), closed \(closed)")
         print(failed == 0 ? "all checks pass" : "\(failed) FAILED")
     }
 

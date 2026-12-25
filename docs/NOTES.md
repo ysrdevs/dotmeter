@@ -424,23 +424,22 @@ Measured on the Storage page with demo data, release build:
 
 What is left during a scan is not drawing: the storage model reports progress about 16 times a second and SwiftUI rebuilds much of the page each time.
 
-**Long answers.** Every piece of a streamed answer used to parse the whole answer so far, rebuild every block of it and get a redraw of its own, so the work grew with the square of the length and a fast answer appeared long after it had arrived. Two things changed, for the Ask Claude card and for Explain:
-
-- **Pieces that are already waiting are joined into one change** (`ArrivedPieces`). There is no timer: a piece that finds the main thread free is shown at once, by itself. One change takes at most 1,000 bytes of a pile, because laying out 50,000 characters in one go held the window up for a third of a second; in thousands the longest gap between frames is about 50 ms.
-- **Finished lines are parsed once** (`MarkdownParser`), and a block whose text has not changed is not laid out again (`MarkdownBlock`). A text with a carriage return in it is still read whole every time.
+**Long answers.** Every piece of a streamed answer used to parse the whole answer so far and lay out every block of it again, so a piece cost more the longer the answer was. For the Ask Claude card and for Explain, a growing answer's finished lines are now parsed once (`MarkdownParser`), and a block whose text has not changed is not laid out again (`MarkdownBlock`). A finished answer, and a text with a carriage return in it, is still read whole.
 
 Main-thread time, release build, the real card in a window fed by a stand-in server:
 
 | Answer | Before | After |
 | --- | --- | --- |
-| 500 characters, 100 pieces a second | 2.4 ms a piece | 2.4 ms |
-| 5,000 | 4.4 ms | 2.3 ms |
-| 16,000 (about Claude's limit) | 8.9 ms | 2.6 ms |
-| 50,000 | 26.5 ms | 4.7 ms |
-| 5,000 in pieces of four, all at once | 3.1 s in all | 0.06 s |
-| 16,000 in pieces of four, all at once | 23 s in all | 0.2 s |
+| 500 characters, 100 pieces a second | 2.8 ms a piece | 2.4 ms |
+| 5,000 | 4.4 ms | 2.9 ms |
+| 16,000 (about Claude's limit) | 9.6 ms | 3.2 ms |
+| 50,000 | 26.8 ms | 5.2 ms |
+| 5,000 in pieces of four, all at once | 3.3 s in all | 1.5 s |
+| 16,000 in pieces of four, all at once | 26 s in all | 6.9 s |
 
-An ordinary answer of a few hundred characters at an ordinary pace costs what it did. So does a long conversation of short answers: with fifty turns a piece costs about 6 ms, nearly all of it layout of the turns before.
+An ordinary answer of a few hundred characters at an ordinary pace costs about what it did. So does a long conversation of short answers, which is nearly all layout of the turns before.
+
+Joining the pieces that are already waiting into one change was built, measured and left out. It takes the last two rows to 0.07 and 0.2 s, but at up to 400 pieces a second the parser alone nearly keeps up, and joining moves the reading of the stream, which is where Stop and errors are handled.
 
 Other things that mattered: counting numbers re-lay out text every frame, so they only count during a scan or a clear; card shadows live on a static background shape, not on animating content; bars pause when their window is hidden or covered.
 
@@ -466,7 +465,7 @@ $BIN --self-test usb             # decoders, verdicts and the cable record, on m
 $BIN --self-test uninstall       # the rule for what the helper may delete, and the search for leftovers, on a made-up app
 open -n -W --stdout out.txt /Applications/Dotmeter.app --args --helper-test   # the helper for real, on locked made-up apps (asks for it if it is off)
 $BIN --self-test openai          # the OpenAI request and stream parsing, without OpenAI
-$BIN --self-test answers         # the blocks of a growing answer against a plain reading at every step, and the joining of pieces that wait
+$BIN --self-test answers         # the blocks of a growing answer against a plain reading at every step
 $BIN --self-test dashboard       # the rules for the Dashboard's card order
 DOTMETER_PROVIDER=openai $BIN --analyze   # one analysis from GPT (the key from the Keychain, or DOTMETER_OPENAI_API_KEY)
 $BIN --helper-state              # what macOS reports about the helper and whether it answers; changes nothing

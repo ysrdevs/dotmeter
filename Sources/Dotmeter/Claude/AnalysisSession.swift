@@ -112,12 +112,12 @@ final class AnalysisSession {
         let structured = question == nil
         task = Task { [weak self] in
             do {
-                let pieces = ArrivedPieces(client.stream(
+                let stream = client.stream(
                     system: structured ? AnalysisPrompt.system : AnalysisPrompt.chatSystem,
                     messages: messages,
                     format: structured ? AnalysisReport.schema : nil
-                ))
-                while let chunk = try await pieces.next() {
+                )
+                for try await chunk in stream {
                     guard let self, !Task.isCancelled else { return }
                     self.turns[self.turns.count - 1].answer += chunk
                 }

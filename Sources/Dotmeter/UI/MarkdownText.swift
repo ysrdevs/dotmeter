@@ -102,18 +102,25 @@ final class MarkdownParser {
     private var read = "", done = Lines()
 
     func blocks(_ text: String, streaming: Bool) -> [MarkdownText.Block] {
-        // A text that does not carry on from the last one is another answer. "\r\n" is one character to Swift, and
-        // whether it ends a line is left to the split in `add`: a text with a carriage return is read whole.
-        let whole = text.utf8.contains(13)
-        if whole || !text.utf8.starts(with: read.utf8) { read = ""; done = Lines() }
-        var rest = text.utf8.dropFirst(read.utf8.count)
-        if !whole, let newline = rest.lastIndex(of: 10) {
-            done.add(String(decoding: rest[..<newline], as: UTF8.self))
-            read += String(decoding: rest[...newline], as: UTF8.self)
-            rest = rest[rest.index(after: newline)...]
+        var all = Lines()
+        // Only a growing answer is worth remembering. A finished one is read whole, and so is one with a carriage
+        // return in it: "\r\n" is one character to Swift, and `add` decides what it ends.
+        if streaming, !text.utf8.contains(13) {
+            // A text that does not carry on from the last one is another answer.
+            if !text.utf8.starts(with: read.utf8) { read = ""; done = Lines() }
+            var rest = text.utf8.dropFirst(read.utf8.count)
+            if let newline = rest.lastIndex(of: 10) {
+                done.add(String(decoding: rest[..<newline], as: UTF8.self))
+                read += String(decoding: rest[...newline], as: UTF8.self)
+                rest = rest[rest.index(after: newline)...]
+            }
+            all = done
+            all.add(String(decoding: rest, as: UTF8.self) + " ▍")
+        } else {
+            read = ""
+            done = Lines()
+            all.add(streaming ? text + " ▍" : text)
         }
-        var all = done
-        all.add(String(decoding: rest, as: UTF8.self) + (streaming ? " ▍" : ""))
         all.flush()
         return all.blocks
     }
