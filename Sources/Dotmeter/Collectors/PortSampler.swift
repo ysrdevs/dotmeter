@@ -15,12 +15,12 @@ final class PortSampler {
     }
 
     private static let tool = "/usr/bin/nettop"
-    /// One sample, every TCP socket under its process, as CSV, numeric, with its state and nothing else: left to
-    /// itself the tool works out every column for every socket, more than ten times the work, and with a thousand
-    /// more sockets than usual it did not finish in the time it is given.
-    static let stateOnly = everyColumn + ["-J", "state"]
-    /// The way it was asked before that, for a macOS whose tool does not answer the short question as expected.
-    static let everyColumn = ["-L", "1", "-n", "-x", "-m", "tcp"]
+    /// One sample, every TCP socket under its process, as CSV, numeric.
+    static let plain = ["-L", "1", "-n", "-x", "-m", "tcp"]
+    /// The same, with less use of the processor, as the tool's manual puts it: the same rows and columns for a
+    /// tenth of the work or less. Without it a Mac with a thousand more sockets than usual did not get its list in
+    /// the time the tool is given.
+    static let gentle = plain + ["-c"]
     /// The tool lists 3,073 sockets at the most, the newest, sometimes a hundred or two fewer, and does not say that
     /// it left any out. The first to go are the ones that have been listening the longest, the system's own among
     /// them. Nothing in the answer gives it away but its length, so a long one is not believed, well before that.
@@ -64,19 +64,19 @@ final class PortSampler {
         return now.timeIntervalSince(sampledAt) < 30 ? readings : nil
     }
 
-    /// The listeners as the tool gives them, read twice when the first answer may be short. About one answer in a
-    /// hundred leaves out the hundred oldest sockets or so, whichever way the tool is asked, and nothing in it says
-    /// so. So a listener that is gone since the last list has to be gone from two answers running, and a list with
-    /// none before it to hold it against is made of two.
+    /// The listeners as the tool gives them, read twice when the first answer may be short. Now and then an answer
+    /// leaves out the hundred oldest sockets or so, more often on a Mac with many, whichever way the tool is
+    /// asked, and nothing in it says so. So a listener that is gone since the last list has to be gone from two
+    /// answers running, and a list with none before it to hold it against is made of two.
     ///
-    /// An answer that is not the one asked for (an error, nothing, another layout) is asked for again the old way,
-    /// once, and taken as it comes. A tool that hangs is not asked again.
+    /// An answer that is not a list (an error, nothing, another layout) is asked for again without `-c`, once, and
+    /// taken as it comes. A tool that hangs is not asked again.
     private func list(_ now: Date) -> [Reading]? {
-        guard let text = read(Self.stateOnly) else { return nil }
-        guard let found = Self.parse(text) else { return read(Self.everyColumn).flatMap(Self.parse).flatMap(Self.whole) }
+        guard let text = read(Self.gentle) else { return nil }
+        guard let found = Self.parse(text) else { return read(Self.plain).flatMap(Self.parse).flatMap(Self.whole) }
         guard let first = Self.whole(found) else { return nil }
         if now.timeIntervalSince(sampledAt) < 30, Self.merged(first, readings) == first { return first }
-        return read(Self.stateOnly).flatMap(Self.parse).flatMap(Self.whole).map { Self.merged(first, $0) }
+        return read(Self.gentle).flatMap(Self.parse).flatMap(Self.whole).map { Self.merged(first, $0) }
     }
 
     /// The listeners of an answer, or nil if it is so long that some may be missing: a list this cannot vouch for
@@ -111,29 +111,21 @@ final class PortSampler {
 
     /// One entry per process and port: the IPv4 and IPv6 sockets of one listener are the same thing to a person.
     ///
-    /// The tool prints a row for each process ("launchd.1,,") followed by a row for each of its sockets
-    /// ("tcp4 *:22<->*:*,Listen,"). With every column, the time comes before the name, and the
-    /// interface between the name and the state. IPv4 writes the port after a colon, IPv6 after a dot. Nil if the heading is neither:
-    /// a layout this cannot read must not pass for a Mac where nothing is listening.
+    /// The tool prints a row for each process ("launchd.1") followed by a row for each of its sockets
+    /// ("tcp4 *:22<->*:*" with its state). IPv4 writes the port after a colon, IPv6 after a dot. Nil if the heading
+    /// is another: a layout this cannot read must not pass for a Mac where nothing is listening.
     static func parse(_ text: String) -> (listeners: [Reading], sockets: Int)? {
         let lines = text.split(whereSeparator: \.isNewline)
-        guard let heading = lines.first else { return nil }
-        let stateOnly = heading == ",state,"
-        guard stateOnly || heading.hasPrefix("time,,interface,state,") else { return nil }
+        guard let heading = lines.first, heading.hasPrefix("time,,interface,state,") else { return nil }
+        let columns = heading.split(separator: ",", omittingEmptySubsequences: false).count
         var found: [String: Reading] = [:]
         var owner: (name: String, pid: Int32)?
         var sockets = 0
         for line in lines.dropFirst() {
-            let what: Substring, state: Substring
-            if stateOnly {
-                // Taken apart from the end, because a process name may hold commas.
-                guard line.last == ",", let comma = line.dropLast().lastIndex(of: ",") else { continue }
-                (what, state) = (line[..<comma], line[line.index(after: comma)...].dropLast())
-            } else {
-                let fields = line.split(separator: ",", omittingEmptySubsequences: false)
-                guard fields.count >= 4 else { continue }
-                (what, state) = (fields[1], fields[3])
-            }
+            let fields = line.split(separator: ",", omittingEmptySubsequences: false)
+            guard fields.count >= 4 else { continue }
+            // A process name may hold commas, and then its row has as many fields too many.
+            let what = fields.count > columns ? Substring(fields[1...(1 + fields.count - columns)].joined(separator: ",")) : fields[1]
             let v4 = what.hasPrefix("tcp4 "), v6 = what.hasPrefix("tcp6 ")
             guard v4 || v6 else {
                 // A process row: its name, a dot, its number. The name itself may hold dots.
@@ -145,7 +137,7 @@ final class PortSampler {
                 continue
             }
             sockets += 1
-            guard state == "Listen", let owner, let arrow = what.range(of: "<->") else { continue }
+            guard fields[3] == "Listen", let owner, let arrow = what.range(of: "<->") else { continue }
             let local = what[what.index(what.startIndex, offsetBy: 5)..<arrow.lowerBound]
             guard let mark = local.lastIndex(of: v4 ? ":" : "."), let port = Int(local[local.index(after: mark)...]), port > 0 else { continue }
             let exposed = !isLoopback(String(local[..<mark]))
@@ -161,8 +153,9 @@ final class PortSampler {
     }
 
     /// Loopback and link-local-on-loopback addresses answer only to this Mac. Any other address counts as
-    /// reachable. That includes one somebody added to the loopback interface by hand: unless a Mac is set otherwise,
-    /// macOS takes a packet for any of its addresses from whichever network it came in by, tunnels aside.
+    /// reachable, whatever interface the tool names beside it. That includes one somebody added to the loopback
+    /// interface by hand: unless a Mac is set otherwise, macOS takes a packet for any of its addresses from
+    /// whichever network it came in by, tunnels aside.
     static func isLoopback(_ address: String) -> Bool {
         address.hasPrefix("127.") || address.hasPrefix("::ffff:127.") || address == "::1" || address == "localhost" || address.hasSuffix("%lo0")
     }
