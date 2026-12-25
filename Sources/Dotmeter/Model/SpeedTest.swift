@@ -5,7 +5,7 @@ import Observation
 /// One run of Apple's `networkQuality`, the tool behind Network Quality in System Settings. It downloads and
 /// uploads against Apple's servers for about fifteen seconds and moves a few hundred megabytes on a fast line,
 /// so it only ever runs when asked.
-struct SpeedResult: Codable, Identifiable {
+struct SpeedResult: Codable, Identifiable, Equatable {
     var id = UUID()
     var date: Date
     /// Bits per second.

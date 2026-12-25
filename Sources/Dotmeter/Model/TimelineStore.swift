@@ -2,7 +2,7 @@ import Foundation
 import Observation
 
 /// One minute of the machine, averaged. A week of these is about ten thousand records.
-struct TimelineMinute: Codable {
+struct TimelineMinute: Codable, Equatable {
     /// Minutes since 1970.
     var t: Int
     var cpu: Float
@@ -24,7 +24,7 @@ struct TimelineMinute: Codable {
 
 /// What one calendar day drew, kept for good: the minute records only go back a week, and a month's or a
 /// year's cost needs longer than that. One small entry a day.
-struct EnergyDay: Codable {
+struct EnergyDay: Codable, Equatable {
     /// Local date, "2026-11-12".
     var day: String
     var wattHours: Double
@@ -84,7 +84,7 @@ struct EnergySummary {
 }
 
 /// Something worth remembering: the Mac ran hot, an app held the processor, the disk ran low, the line dropped.
-struct TimelineEvent: Codable, Identifiable {
+struct TimelineEvent: Codable, Identifiable, Equatable {
     enum Kind: String, Codable, CaseIterable {
         case hot, throttled, memory, disk, app, offline, battery, usb, microphone, camera, crash, accessory
 
@@ -140,7 +140,7 @@ struct TimelineEvent: Codable, Identifiable {
         }
     }
 
-    struct App: Codable {
+    struct App: Codable, Equatable {
         var name: String
         var bundlePath: String?
         /// Cores in use at the worst moment.
@@ -164,8 +164,9 @@ struct TimelineEvent: Codable, Identifiable {
     var duration: TimeInterval { (end ?? Date()).timeIntervalSince(start) }
 }
 
-/// The app's memory: a week of minute averages, the events inside it, and speed test results. Kept in one
-/// small file in Application Support, written every five minutes and when the app quits.
+/// The app's memory: a week of minute averages, the events inside it, and speed test results. Kept in
+/// Application Support, written every five minutes and when the app quits: what is new since the last save goes in a
+/// journal beside the file, and the file itself is written once a day (see TimelineJournal.swift).
 @MainActor
 @Observable
 final class TimelineStore {
@@ -188,7 +189,10 @@ final class TimelineStore {
     @ObservationIgnored private var batteryCount = 0
     @ObservationIgnored private var dirty = false
     @ObservationIgnored private var lastSave = Date()
-    @ObservationIgnored private let url: URL?
+    /// How many minutes have ever been added, so that a save can tell the new ones.
+    @ObservationIgnored private var added = 0
+    /// Nil when nothing is to be written down.
+    @ObservationIgnored private let disk: TimelineDisk?
     /// The crash reports already written into the events, by their own identifiers, each with its time: a
     /// report is never counted twice, even after its event was forgotten.
     @ObservationIgnored private(set) var crashReports: [String: Date] = [:]
@@ -196,7 +200,7 @@ final class TimelineStore {
     /// Debug: DOTMETER_TIMELINE_DEMO=1 fills in a made-up week and never writes it down.
     nonisolated static let demo = ProcessInfo.processInfo.environment["DOTMETER_TIMELINE_DEMO"] == "1"
 
-    struct File: Codable {
+    struct File: Codable, Equatable {
         var recordingSince: Date
         var minutes: [TimelineMinute]
         var events: [TimelineEvent]
@@ -205,12 +209,9 @@ final class TimelineStore {
         var days: [EnergyDay]?
         /// Absent in files written before 2.2.
         var crashReports: [String: Date]?
-    }
-
-    /// The file as it was found, and where it is kept.
-    struct Saved {
-        var url: URL?
-        var file: File?
+        /// Which writing of the file this is, for the journal beside it to name. Absent in files from before there
+        /// was a journal.
+        var stamp: String?
     }
 
     private static let dayFormat: DateFormatter = {
@@ -242,23 +243,20 @@ final class TimelineStore {
     /// Reads the file. A full one takes tens of milliseconds, so the app has it read off the main thread.
     nonisolated static func read() -> Saved {
         guard !demo else { return Saved() }
-        let url: URL?
-        // Debug: DOTMETER_TIMELINE_PATH keeps test runs out of the real history.
+        // Debug: DOTMETER_TIMELINE_PATH keeps test runs out of the real history, the journal included.
         if let override = ProcessInfo.processInfo.environment["DOTMETER_TIMELINE_PATH"] {
-            url = URL(fileURLWithPath: override)
+            return Saved(reading: URL(fileURLWithPath: override))
         } else if let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
-            url = support.appendingPathComponent(App.supportFolder, isDirectory: true).appendingPathComponent("timeline.json")
-        } else {
-            url = nil
+            return Saved(reading: support.appendingPathComponent(App.supportFolder, isDirectory: true).appendingPathComponent("timeline.json"))
         }
-        return Saved(url: url, file: url.flatMap { try? Data(contentsOf: $0) }.flatMap { try? JSONDecoder().decode(File.self, from: $0) })
+        return Saved()
     }
 
     /// A store is only ever made from a file that has been read. One that started empty and was filled in later
     /// could be saved in between, over a week of history and years of the energy ledger.
     init(_ saved: Saved = TimelineStore.read()) {
         if Self.demo {
-            url = nil
+            disk = nil
             let made = TimelineDemo.make()
             minutes = made.minutes
             events = made.events
@@ -267,10 +265,14 @@ final class TimelineStore {
             energyDays = TimelineDemo.ledger(endingWith: Self.ledger(from: made.minutes))
             return
         }
-        url = saved.url
+        var position = saved.position
         if let file = saved.file {
             let cutoff = Int(Date().timeIntervalSince1970 / 60) - Self.keepMinutes
-            minutes = file.minutes.filter { $0.t >= cutoff }
+            let recent = file.minutes.filter { $0.t >= cutoff }
+            minutes = recent
+            // The journal can only say that minutes went from the front. After the clock was set back they may not
+            // have, and then the whole file is written.
+            if !file.minutes.suffix(recent.count).allSatisfy({ $0.t >= cutoff }) { position = nil }
             // Whatever was still going on when the app last quit ended then, as far as anyone can say.
             events = file.events.map { event in
                 var closed = event
@@ -284,12 +286,15 @@ final class TimelineStore {
             crashReports = file.crashReports ?? [:]
             dirty = false
         }
+        disk = saved.url.map { TimelineDisk(url: $0, position: position, unreadable: saved.unreadable) }
     }
 
     // MARK: Recording
 
     /// For the test command: write whatever has been recorded, now.
     func flushForTesting() { flush() }
+    /// For the tests: until a save that was asked for has been made.
+    func waitForDisk() { disk?.wait() }
 
     /// What today has added up to so far: the traffic carried, the hottest minute, and how often and how long the
     /// Mac ran hot. Worked out again only when a minute or an event has been added.
@@ -371,6 +376,7 @@ final class TimelineStore {
             netIn: Float(sums[5] / n), netOut: Float(sums[6] / n), power: Float(sums[7] / n), disk: Float(sums[8] / n),
             battery: batteryCount > 0 ? Float(batterySum / Double(batteryCount)) : nil
         ))
+        added += 1
         if minutes.count > Self.keepMinutes { minutes.removeFirst(minutes.count - Self.keepMinutes) }
         let watts = sums[7] / n
         if watts > 0 {
@@ -420,31 +426,28 @@ final class TimelineStore {
         energyDays = []
         recordingSince = Date()
         dirty = true
-        save()
+        // Nothing of what was there may stay behind in the journal.
+        save(whole: true)
     }
 
     // MARK: Disk
 
-    func save() {
+    /// Everything that is kept.
+    var file: File {
+        File(recordingSince: recordingSince, minutes: minutes, events: events, speedTests: speedTests, days: energyDays, crashReports: crashReports)
+    }
+
+    func save(whole: Bool = false) {
         lastSave = Date()
-        guard dirty, let url, !Self.demo else { return }
+        guard dirty, let disk else { return }
         dirty = false
-        let file = File(recordingSince: recordingSince, minutes: minutes, events: events, speedTests: speedTests, days: energyDays, crashReports: crashReports)
-        Task.detached(priority: .utility) {
-            guard let data = try? JSONEncoder().encode(file) else { return }
-            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try? data.write(to: url, options: .atomic)
-        }
+        disk.save(file, added: added, whole: whole)
     }
 
     /// Synchronous, for the moment before the app exits.
     func saveNow() {
         flush()
-        guard dirty, let url, !Self.demo else { return }
-        let file = File(recordingSince: recordingSince, minutes: minutes, events: events, speedTests: speedTests, days: energyDays, crashReports: crashReports)
-        guard let data = try? JSONEncoder().encode(file) else { return }
-        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? data.write(to: url, options: .atomic)
+        disk?.saveNow(file, added: added, dirty: dirty)
         dirty = false
     }
 
