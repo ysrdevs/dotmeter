@@ -80,9 +80,8 @@ struct ClaudeClient {
         // Marks the end of the conversation so far. It sits beside the messages, which stay as they are.
         let asked = cache?.ask(model: model, effort: effort, system: system, messages: messages)
         if asked?.marked == true { body["cache_control"] = ["type": "ephemeral"] }
-        // Unsorted, the two keys of a message change places from one request to the next, and what is kept has to be
-        // the same again. A report's schema is left alone: there the order of the keys means something.
-        request.httpBody = try JSONSerialization.data(withJSONObject: body, options: format == nil ? .sortedKeys : [])
+        // The same bytes from one request to the next, or what is kept could not be read back.
+        request.httpBody = JSON.request(body)
 
         let (bytes, response) = try await URLSession.shared.bytes(for: request)
         guard let http = response as? HTTPURLResponse else { throw ClaudeError.stream("No response from Anthropic.") }

@@ -431,6 +431,8 @@ enum DebugTools {
             openAISelfTest()
         case "dashboard":
             dashboardSelfTest()
+        case "report":
+            await reportSelfTest()
         case "storage":
             await storageSelfTest(models: models)
         case "uninstall":

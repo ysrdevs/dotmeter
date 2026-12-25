@@ -266,7 +266,7 @@ Answers can come from Claude (Anthropic) or from GPT (OpenAI). Settings has the 
 - **Claude** defaults to Claude Opus 5.5 at low effort, which answers in a few seconds and costs roughly a cent per analysis. Sonnet 5.5 and Haiku 5.5 can be chosen instead.
 - **GPT** uses `gpt-6.1-sol` through OpenAI's Responses API (`POST /v1/responses`), streamed, with the same three effort levels, and with `store` off so OpenAI keeps nothing of the conversation. Its output allowance is set well above what an answer needs (16,384 tokens), because the model's reasoning is paid for out of the same allowance.
 
-The first answer is requested as JSON against a schema and rendered natively; follow-ups are prose. The schema names every field as required and closes every object, which is what both providers' strict modes ask for.
+The first answer is requested as JSON against a schema and rendered natively; follow-ups are prose. The schema names every field as required and closes every object, which is what both providers' strict modes ask for. Both providers write an answer in the order the schema lists its fields, so `JSON.request` sends them in the order `required` names them: status, verdict, culprits, actions, thermal. Written straight from a Swift dictionary they went out in a new order at every launch, and in 23 of 60 launches the verdict came after the steps. The whole request is now the same bytes at every launch.
 
 The OpenAI side was built and tested without an OpenAI key: the request and every stream event are checked by `--self-test openai`, and a whole analysis was run against a stand-in server on this Mac that speaks the same protocol (a good answer, a rejected key, an empty balance, an answer cut short). It has not yet made a real call to OpenAI.
 
@@ -274,7 +274,7 @@ The OpenAI side was built and tested without an OpenAI key: the request and ever
 
 By documented prices at 3.5 bytes a token, the input of 20 quick questions to Opus 5.5 comes to $0.14 in place of $0.44, and of 50 to $0.26 in place of $1.99; the worst pattern found costs 5% more. **These figures are calculated: no real answer has been read back from Claude's cache yet.** To see it, ask ten quick questions and look at the "Rate Limit Use + Caching - Input Tokens" chart on platform.claude.com/usage. OpenAI does this without being asked, so its request is as it was.
 
-A question's JSON is written with its keys sorted, because Swift otherwise swaps the two keys of a message from one request to the next. The check-up's is not: Claude writes a report in the order of the schema's keys, and sorting would put the verdict last.
+What is kept is read back only if the next request begins with the same bytes. Swift by itself swaps the two keys of a message from one request to the next; `JSON.request` writes them in one order.
 
 ## How it reads the machine
 
@@ -456,6 +456,7 @@ $BIN --self-test uninstall       # the rule for what the helper may delete, and 
 open -n -W --stdout out.txt /Applications/Dotmeter.app --args --helper-test   # the helper for real, on locked made-up apps (asks for it if it is off)
 $BIN --self-test openai          # the OpenAI request and stream parsing, without OpenAI
 $BIN --self-test dashboard       # the rules for the Dashboard's card order
+$BIN --self-test report          # the order of the report's fields in both providers' requests, and reading a report cut off anywhere; nothing is sent
 DOTMETER_PROVIDER=openai $BIN --analyze   # one analysis from GPT (the key from the Keychain, or DOTMETER_OPENAI_API_KEY)
 $BIN --helper-state              # what macOS reports about the helper and whether it answers; changes nothing
 $BIN --ports                     # every app listening for connections, as the Network page lists them
