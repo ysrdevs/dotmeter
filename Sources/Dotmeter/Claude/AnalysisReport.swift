@@ -99,6 +99,7 @@ struct AnalysisReport {
     }
 
     /// JSON schema sent as `output_config.format`. Mirrors the struct above; all fields required, no extra keys.
+    /// `required` is also the order the fields are sent in, and so the order they are answered in (`JSON.request`).
     static let schema: [String: Any] = [
         "type": "object",
         "additionalProperties": false,
@@ -149,6 +150,27 @@ struct AnalysisReport {
             ],
         ],
     ]
+}
+
+extension JSON {
+    /// The body of a request, the same bytes at every launch. Both services write an answer's fields in the order
+    /// the schema lists them, and a Swift dictionary lists them in a new order at every launch, so the verdict could
+    /// come last. Each object's fields go out in the order its `required` names them.
+    static func request(_ body: [String: Any]) -> Data { Data(JSON(parsed: body).fieldsInOrder.compact.utf8) }
+
+    private var fieldsInOrder: JSON {
+        switch self {
+        case .array(let items): return .array(items.map(\.fieldsInOrder))
+        case .object(let pairs):
+            let order = (self["required"]?.items ?? []).compactMap { if case .string(let name) = $0 { return name }; return nil }
+            return .object(pairs.map { key, value in
+                guard key == "properties", case .object(let fields) = value.fieldsInOrder else { return (key, value.fieldsInOrder) }
+                let named = order.compactMap { name in fields.first { $0.key == name } }
+                return (key, .object(named + fields.filter { !order.contains($0.key) }))
+            })
+        default: return self
+        }
+    }
 }
 
 /// Closes an unfinished JSON document (open strings, arrays, objects) so it can be parsed while still streaming.
