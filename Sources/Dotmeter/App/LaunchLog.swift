@@ -1,28 +1,7 @@
 import Foundation
 
-/// Something slow the app needs at launch (a file, a question to macOS), started on another thread at once and
-/// waited for only where its answer is needed.
-final class Early<Value>: @unchecked Sendable {
-    /// One at a time and in order: whoever asks for the answer comes after the work. Waiting this way also lends
-    /// the work the priority of the thread that waits.
-    private let queue = DispatchQueue(label: App.bundleID + ".early", qos: .userInitiated)
-    private var value: Value?
-
-    init(_ work: @escaping () -> Value) {
-        queue.async { self.value = work() }
-    }
-
-    /// The answer. Waits for it if it is not there yet.
-    func get() -> Value {
-        let started = DispatchTime.now().uptimeNanoseconds
-        let answer = queue.sync { value! }
-        LaunchLog.waited(since: started)
-        return answer
-    }
-}
-
 /// Debug: DOTMETER_LOG_LAUNCH=1 prints how far the launch had come, in milliseconds since the process started, at
-/// each step, and how long the main thread was held up making the models or waiting for something slow.
+/// each step, and how long the main thread was held up making the models.
 enum LaunchLog {
     static let on = ProcessInfo.processInfo.environment["DOTMETER_LOG_LAUNCH"] == "1"
     @MainActor private static var seen: Set<String> = []
@@ -39,11 +18,6 @@ enum LaunchLog {
         let value = work()
         say(String(format: "made %@, main thread %.1f ms", what, Double(DispatchTime.now().uptimeNanoseconds - started) / 1e6))
         return value
-    }
-
-    static func waited(since started: UInt64) {
-        guard on, Thread.isMainThread else { return }
-        say(String(format: "waited on the main thread %.1f ms", Double(DispatchTime.now().uptimeNanoseconds - started) / 1e6))
     }
 
     private static func say(_ text: String) {

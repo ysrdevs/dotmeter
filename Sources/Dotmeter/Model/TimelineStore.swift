@@ -239,7 +239,7 @@ final class TimelineStore {
         return days
     }
 
-    /// Reads the file. A full one takes tens of milliseconds, so the app has it read off the main thread.
+    /// Reads the file. A full one takes tens of milliseconds.
     nonisolated static func read() -> Saved {
         guard !demo else { return Saved() }
         let url: URL?

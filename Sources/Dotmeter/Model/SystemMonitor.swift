@@ -117,9 +117,9 @@ final class SystemMonitor {
         }
     }
 
-    /// Opening them lists every SMC key and every power channel, about 220 ms, so it starts with the app on another
-    /// thread and the first pass waits for it. Only a pass touches them, and there is one at a time.
-    @ObservationIgnored private let collectors = Early { Collectors() }
+    /// Opening them lists every SMC key and every power channel, about 220 ms, so it is done in the background from
+    /// the moment the monitor is made, and the first pass begins when it is done. Only a pass is ever given them.
+    @ObservationIgnored private let collectors = Task.detached(priority: .userInitiated) { Collectors() }
     @ObservationIgnored private var loopTask: Task<Void, Never>?
     @ObservationIgnored private var observers: [(Snapshot) -> Void] = []
     @ObservationIgnored private var refreshing = false
@@ -181,7 +181,7 @@ final class SystemMonitor {
         }
         if full { lastFull = Date() }
         let started = DispatchTime.now().uptimeNanoseconds
-        let snap = await Task.detached(priority: .utility) { collectors.get().collect(options) }.value
+        let snap = await Task.detached(priority: .utility) { await collectors.value.collect(options) }.value
         let collected = DispatchTime.now().uptimeNanoseconds
         latest = snap
         LaunchLog.reached("first reading")
