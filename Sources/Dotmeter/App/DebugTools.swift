@@ -431,6 +431,8 @@ enum DebugTools {
             dashboardSelfTest()
         case "storage":
             await storageSelfTest(models: models)
+        case "scan":
+            await scanSelfTest()
         case "uninstall":
             await uninstallSelfTest()
         case "update":
@@ -1180,11 +1182,13 @@ enum DebugTools {
         print(lines.joined(separator: "\n"))
     }
 
-    /// `Dotmeter --scan-test <folder>`: time the directory walker on one folder and print what it found.
-    static func scanTest(_ path: String) {
+    /// `Dotmeter --scan-test <folder> [walkers]`: time a scan of one folder and print what it found.
+    static func scanTest(_ path: String, sharing: Int?) {
         let start = Date()
         let deduper = ScanDeduper()
-        var stats = DirectoryWalker.walk(path, cancelled: { false }) { _, _ in }
+        let pool = WalkPool([[path]], sharing: max(1, sharing ?? WalkPool.usualSharing)) { _, _, _, _ in }
+        DispatchQueue.concurrentPerform(iterations: pool.walkers) { pool.work(as: $0) { false } }
+        var stats = pool.results()[0][0]
         let sharedFiles = stats.shared.count
         DirectoryWalker.resolve(&stats, with: deduper)
         let elapsed = Date().timeIntervalSince(start)

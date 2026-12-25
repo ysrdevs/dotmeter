@@ -37,6 +37,9 @@ struct StorageScanUpdate: Sendable {
 }
 
 struct StorageScanResult: Sendable {
+    /// False when a folder was left out, by a scan that was called off or one that went wrong. Its figures are too
+    /// small then, and must not be shown.
+    var complete = true
     var bytes: [String: Double] = [:]
     var details: [String: String] = [:]
     var children: [String: [StorageChild]] = [:]
