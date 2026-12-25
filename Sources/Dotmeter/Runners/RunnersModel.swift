@@ -26,6 +26,8 @@ final class RunnersModel {
         var process: RunnerProcess?
         var loaded: Int
         var installed: Int?
+        /// Its processes are there and its first answer is still being waited for, so nothing is said about it yet.
+        var waiting = false
         var id: String { "\(kind.rawValue):\(port)" }
     }
 
@@ -34,6 +36,8 @@ final class RunnersModel {
         var runners: [Runner] = []
         var loaded: [Loaded] = []
         var installed: [RunnerModel] = []
+        /// An early look: some runner has yet to answer for the first time, so there may be more than this.
+        var waiting = false
 
         /// What the loaded models hold together, counting only sizes that are known.
         var held: UInt64 { loaded.compactMap(\.model.size).reduce(0, +) }
@@ -47,6 +51,9 @@ final class RunnersModel {
 
     /// Nil until the runners have been asked once.
     private(set) var readings: [RunnerReading]?
+    /// What had answered soon after the runners were asked for the very first time, shown until `readings` is there,
+    /// so that one that hangs does not keep the page empty. Only the page looks at it. Nothing is decided by it.
+    private(set) var early: [RunnerReading]?
     private(set) var processes: [RunnerKind: RunnerProcess] = [:]
     /// The last speed test of each model, kept until the app quits.
     private(set) var speeds: [String: Speed] = [:]
@@ -55,9 +62,13 @@ final class RunnersModel {
     /// Debug: DOTMETER_MODELS_DEMO=1 shows invented runners and models and asks nothing; `empty` shows the page
     /// as it is on a Mac with no runner.
     @ObservationIgnored let demo = ProcessInfo.processInfo.environment["DOTMETER_MODELS_DEMO"].flatMap { $0 == "0" ? nil : $0 }
-    @ObservationIgnored let endpoints = RunnerEndpoints.from(ProcessInfo.processInfo.environment)
+    @ObservationIgnored let endpoints: RunnerEndpoints
+    /// How long the first answer is held back for the others to come with it: runners that are well
+    /// answer within a few milliseconds of each other. Nil never shows anything early.
+    @ObservationIgnored private let patience: Duration?
+    @ObservationIgnored private var come: [RunnerReading] = []
     @ObservationIgnored private var readAt: Date?
-    @ObservationIgnored private var asking = false
+    @ObservationIgnored private(set) var asking = false
     @ObservationIgnored private var tick = 0
     /// The refresh at which each address last failed to answer.
     @ObservationIgnored private var quiet: [URL: Int] = [:]
@@ -71,7 +82,9 @@ final class RunnersModel {
     @ObservationIgnored private var debugSpeed = ProcessInfo.processInfo.environment["DOTMETER_MODELS_SPEED"]
     @ObservationIgnored private let demoStart = Date()
 
-    init() {
+    init(endpoints: RunnerEndpoints = .from(ProcessInfo.processInfo.environment), patience: Duration? = .milliseconds(100)) {
+        self.endpoints = endpoints
+        self.patience = patience
         if demo != nil { loadedCount = RunnersDemo.picture(demo, since: demoStart).loaded.count }
     }
 
@@ -89,12 +102,14 @@ final class RunnersModel {
 
     /// Called by the Models page for each new reading it shows. Picks the runners' processes out of that reading,
     /// and asks their ports off the main thread, one round at a time.
-    func refresh(with snapshot: Snapshot) {
+    func refresh(with snapshot: Snapshot) { refresh(among: snapshot.processes) }
+
+    func refresh(among all: [ProcessUsage]) {
         if demo != nil {
             pressDebugSpeed()
             return
         }
-        let found = match(snapshot.processes)
+        let found = match(all)
         if found != processes { processes = found }
         guard !asking else { return }
         asking = true
@@ -132,15 +147,25 @@ final class RunnersModel {
         }
 
         let askOllama = ollama, askLMStudio = lmStudio, askLocal = local
+        let isFirst = readings == nil
+        // Passes an answer on, and tells the page of it when it has nothing to show yet. The round does not wait for that.
+        let heard: @Sendable (RunnerReading) -> RunnerReading = { [weak self] reading in
+            if isFirst, reading.answered { Task { await self?.came(reading) } }
+            return reading
+        }
         Task.detached(priority: .utility) { [weak self] in
-            async let first: RunnerReading? = askOllama == nil ? nil : await RunnerReader.ollama(base: askOllama!.base, installed: askOllama!.installed, version: askOllama!.version)
-            async let second: RunnerReading? = askLMStudio == nil ? nil : await RunnerReader.lmStudio(base: askLMStudio!.base, variant: askLMStudio!.variant)
+            async let first: RunnerReading? = askOllama == nil ? nil : heard(await RunnerReader.ollama(base: askOllama!.base, installed: askOllama!.installed, version: askOllama!.version))
+            async let second: RunnerReading? = askLMStudio == nil ? nil : heard(await RunnerReader.lmStudio(base: askLMStudio!.base, variant: askLMStudio!.variant))
             var answers: [RunnerReading] = []
             var details: [URL: RunnerReader.LlamaDetail] = [:]
             var silent: [URL] = []
             await withTaskGroup(of: (URL, (reading: RunnerReading, detail: RunnerReader.LlamaDetail?)?).self) { group in
                 for ask in askLocal {
-                    group.addTask { (ask.base, await RunnerReader.local(base: ask.base, mlx: ask.mlx, known: ask.known)) }
+                    group.addTask {
+                        let answer = await RunnerReader.local(base: ask.base, mlx: ask.mlx, known: ask.known)
+                        if let answer { _ = heard(answer.reading) }
+                        return (ask.base, answer)
+                    }
                 }
                 for await (base, answer) in group {
                     if let answer {
@@ -156,6 +181,21 @@ final class RunnersModel {
             let all = asked + answers
             let failed = silent + asked.filter { !$0.answered }.map(\.base)
             await self?.apply(all, details: details, silent: failed, tick: tick, askedInstalled: askOllama?.installed == true, askedVersion: askOllama?.version == true)
+        }
+    }
+
+    /// An answer to the very first round. What has come is shown once, a moment after the first of them. Anything
+    /// later waits for the round to be over, so the page changes at most once more.
+    private func came(_ reading: RunnerReading) {
+        guard let patience, readings == nil else { return }
+        come.append(reading)
+        guard come.count == 1 else { return }
+        Task { [weak self] in
+            try? await Task.sleep(for: patience)
+            guard let self, self.readings == nil else { return }
+            // In the order `apply` puts them in.
+            let order: [RunnerKind] = [.ollama, .lmStudio]
+            self.early = self.come.sorted { (order.firstIndex(of: $0.kind) ?? 2, $0.base.absoluteString) < (order.firstIndex(of: $1.kind) ?? 2, $1.base.absoluteString) }
         }
     }
 
@@ -193,16 +233,24 @@ final class RunnersModel {
             versionAt = nil
         }
 
-        // Colours are handed out largest first, the order the bar and the list show them in.
-        let ids = next.flatMap(\.loaded).sorted { ($0.size ?? 0) > ($1.size ?? 0) }.map(\.id)
+        let count = Self.colour(next, &tones)
+        if readings != next { readings = next }
+        if early != nil { early = nil }
+        come = []
+        if loadedCount != count { loadedCount = count }
+        pressDebugSpeed()
+    }
+
+    /// Colours are handed out largest first, the order the bar and the list show them in. Returns how many models
+    /// are loaded.
+    private static func colour(_ readings: [RunnerReading], _ tones: inout [String: Int]) -> Int {
+        let ids = readings.flatMap(\.loaded).sorted { ($0.size ?? 0) > ($1.size ?? 0) }.map(\.id)
         for key in tones.keys where !ids.contains(key) { tones[key] = nil }
         for id in ids where tones[id] == nil {
             let used = Set(tones.values)
             tones[id] = (0..<PX.palette.count).first { !used.contains($0) } ?? tones.count
         }
-        if readings != next { readings = next }
-        if loadedCount != ids.count { loadedCount = ids.count }
-        pressDebugSpeed()
+        return ids.count
     }
 
     /// The runners' processes among everything running. A process is classified once and remembered by its pid.
@@ -238,12 +286,15 @@ final class RunnersModel {
 
     var picture: Picture? {
         if demo != nil { return RunnersDemo.picture(demo, since: demoStart) }
-        guard let readings else { return nil }
-        return Self.picture(readings: readings, processes: processes, tones: tones, bundleVersions: bundleVersions)
+        if let readings { return Self.picture(readings: readings, processes: processes, tones: tones, bundleVersions: bundleVersions) }
+        guard let early else { return nil }
+        var tones: [String: Int] = [:]
+        _ = Self.colour(early, &tones)
+        return Self.picture(readings: early, processes: processes, tones: tones, bundleVersions: bundleVersions, waiting: true)
     }
 
-    static func picture(readings: [RunnerReading], processes: [RunnerKind: RunnerProcess], tones: [String: Int] = [:], bundleVersions: [String: String] = [:]) -> Picture {
-        var picture = Picture()
+    static func picture(readings: [RunnerReading], processes: [RunnerKind: RunnerProcess], tones: [String: Int] = [:], bundleVersions: [String: String] = [:], waiting: Bool = false) -> Picture {
+        var picture = Picture(waiting: waiting)
         for kind in RunnerKind.allCases {
             let process = processes[kind]
             let answered = readings.filter { $0.kind == kind && $0.answered }
@@ -272,7 +323,7 @@ final class RunnersModel {
                 case .lmStudio: port = 1234
                 case .llamaCpp, .mlx: port = process.ports.first ?? 8080
                 }
-                picture.runners.append(Runner(kind: kind, port: port, version: appVersion, answering: false, process: process, loaded: 0))
+                picture.runners.append(Runner(kind: kind, port: port, version: appVersion, answering: false, process: process, loaded: 0, waiting: waiting))
             }
         }
         picture.installed.sort { ($0.size ?? 0, $1.title) > ($1.size ?? 0, $0.title) }
@@ -286,7 +337,8 @@ final class RunnersModel {
     /// One short prompt to a model that is in memory, on the user's click. One test at a time, since two at once
     /// would slow each other.
     func measureSpeed(_ id: String) {
-        guard !isMeasuring, let model = picture?.loaded.first(where: { $0.id == id })?.model, model.generates else { return }
+        // Not in an early look, whose rows may still move under the pointer.
+        guard !isMeasuring, demo != nil || readings != nil, let model = picture?.loaded.first(where: { $0.id == id })?.model, model.generates else { return }
         speeds[id] = .running
         if demo != nil {
             Task { [weak self] in
@@ -345,7 +397,8 @@ final class RunnersModel {
 
     /// What is loaded and what it holds, as text for the assistant.
     func explainText(memory: MemoryStats?) -> String? {
-        Self.explain(picture, speeds: speeds, memory: memory, now: Date())
+        // An early look is not told: half an answer would be taken for all of it.
+        picture?.waiting == true ? nil : Self.explain(picture, speeds: speeds, memory: memory, now: Date())
     }
 
     static func explain(_ picture: Picture?, speeds: [String: Speed], memory: MemoryStats?, now: Date) -> String? {

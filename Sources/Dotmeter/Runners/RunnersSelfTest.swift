@@ -2,7 +2,7 @@ import Foundation
 
 /// Answers as the runners' own documentation gives them, with invented model names where a test adds its own.
 /// Kept here so the decoders are checked against the shapes they were written for, without a runner.
-private enum RunnerFixtures {
+enum RunnerFixtures {
     static let ollamaPS = """
     {"models":[{"name":"gemma4","model":"gemma4","size":6591830464,"digest":"c6eb396dbd5992bbe3f5cdb947e8bbc0ee413d7c17e2beaae69f5d569cf982eb",
     "details":{"parent_model":"","format":"gguf","family":"gemma4","families":["gemma4"],"parameter_size":"8.0B","quantization_level":"Q4_K_M"},
@@ -287,6 +287,18 @@ extension DebugTools {
             check("the sidebar says nothing before the runners have been asked", models.runners.sidebarValue == "")
         } else {
             check("the sidebar counts the made-up models", models.runners.sidebarValue == "5 loaded", models.runners.sidebarValue)
+        }
+
+        // An early look, while a runner is still being waited for: no totals and no alerts.
+        var early = two
+        early.waiting = true
+        var tight = memory
+        tight.pressure = .critical
+        check("while a runner is waited for, the subtitle counts nothing", RunnersPage.subtitle(early) == "Looking for more runners", RunnersPage.subtitle(early))
+        check("the headline counts only so far", RunnersMeter.model(early, memory: memory, now: now, most: 7).status == .plain("Two models loaded so far, 61 GB; 398 GB free") && RunnersMeter.model(RunnersModel.Picture(runners: two.runners, waiting: true), memory: memory, now: now, most: 7).status == .plain("No models loaded so far; 398 GB free"))
+        check("and its footer names no model, even when memory is tight", RunnersMeter.model(early, memory: tight, now: now, most: 7).footer.key.hasPrefix("g:Waiting for") && RunnersMeter.model(two, memory: tight, now: now, most: 7).footer.key.contains("Memory is tight"))
+        if models.runners.demo == nil {
+            for result in await RunnersRoundTest.run() { check(result.name, result.ok, result.got) }
         }
 
         // A stand-in, when one is named: read it, and time a model on it. Never a real runner.
