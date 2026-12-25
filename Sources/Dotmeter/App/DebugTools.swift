@@ -437,6 +437,8 @@ enum DebugTools {
             await updateSelfTest()
         case "wall":
             await wallSelfTest(models: models)
+        case "windows":
+            await windowsSelfTest(models: models)
         case "floating":
             await floatingSelfTest(models: models)
         case "card":
