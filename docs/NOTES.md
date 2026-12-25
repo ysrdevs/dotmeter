@@ -451,7 +451,7 @@ $BIN --bench                     # time each collector: elapsed, and how much of
 $BIN --usb                       # every port, cable, link, device and screen as text, with the verdicts
 $BIN --usb --json                # the same as JSON, raw identity words and certificate number included
 $BIN --self-test usb             # decoders, verdicts and the cable record, on made-up ports and a file of its own
-$BIN --self-test claude          # which questions are marked for Claude's cache and what that costs, on 5,440 made-up conversations; the real client against answers made inside the process
+$BIN --self-test claude          # which questions are marked for Claude's cache and what that costs, on 5,440 made-up conversations; the real client against answers made inside the process (leave DOTMETER_MOCK_ANALYSIS unset)
 $BIN --self-test uninstall       # the rule for what the helper may delete, and the search for leftovers, on a made-up app
 open -n -W --stdout out.txt /Applications/Dotmeter.app --args --helper-test   # the helper for real, on locked made-up apps (asks for it if it is off)
 $BIN --self-test openai          # the OpenAI request and stream parsing, without OpenAI
