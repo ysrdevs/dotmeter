@@ -23,6 +23,15 @@ struct MeterItem: Identifiable {
     var inLegend = true
 }
 
+/// What a line of a card says, without its figures. A line fades when this changes: every frame of a fade lays
+/// out the whole page, and the figures alone are new on nearly every reading, so they change in place.
+private func wording(_ text: String) -> String {
+    String(String.UnicodeScalarView(text.unicodeScalars.filter { !figureParts.contains($0) }))
+}
+
+/// Digits, and what a number is grouped and pointed with here or in other countries.
+private let figureParts = CharacterSet.decimalDigits.union(CharacterSet(charactersIn: ".,'’\u{A0}\u{202F}"))
+
 enum MeterStatus: Equatable {
     case plain(String)
     /// "Calculating" + a monospaced path.
@@ -32,12 +41,13 @@ enum MeterStatus: Equatable {
     /// Something did not happen, and why.
     case warning(String)
 
+    /// The line fades when this changes.
     var key: String {
         switch self {
-        case .plain(let s): return "p:" + s
-        case .activity(let a, _): return "a:" + a
-        case .success(let a, let b): return "s:" + a + b
-        case .warning(let s): return "w:" + s
+        case .plain(let s): return "p:" + wording(s)
+        case .activity(let a, _): return "a:" + wording(a)
+        case .success(let a, let b): return "s:" + wording(a + b)
+        case .warning(let s): return "w:" + wording(s)
         }
     }
 }
@@ -58,11 +68,12 @@ enum MeterFooter {
     case suggestion(icon: MeterIcon, rgb: RGB, text: String, action: MeterAction?)
     case success(String)
 
+    /// The footer fades when this changes.
     var key: String {
         switch self {
-        case .searching(let s): return "w:" + s
-        case .suggestion(_, _, let text, let action): return "g:" + text + (action?.title ?? "")
-        case .success(let s): return "s:" + s
+        case .searching(let s): return "w:" + wording(s)
+        case .suggestion(_, _, let text, let action): return "g:" + wording(text + (action?.title ?? ""))
+        case .success(let s): return "s:" + wording(s)
         }
     }
 }
