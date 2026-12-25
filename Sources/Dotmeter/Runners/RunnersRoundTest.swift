@@ -1,11 +1,13 @@
 import Foundation
 import Network
 
-/// A made-up runner on 127.0.0.1, on a port of its own, that can be told how to behave from one round to the next.
+/// A made-up runner on 127.0.0.1, on a port of its own, that gives recorded answers and can be told how to behave
+/// from one round to the next.
 private final class StandIn: @unchecked Sendable {
     enum Manner: Equatable {
-        case well, hangs, refuses, drips, drops, garbage, hangsUp, stranger
-        case late(Double)
+        /// `pieces` sends the whole answer in a dozen parts within a third of a second, `drips` never gets to the end.
+        case well, pieces, drips, hangs, hangsUp, cut, garbage, refuses
+        case late(Double), status(Int), hangsOn(String)
     }
 
     let kind: RunnerKind
@@ -13,7 +15,7 @@ private final class StandIn: @unchecked Sendable {
     private var listener: NWListener?
     private var connections: [NWConnection] = []
     private var manner = Manner.well
-    private var loaded: [(name: String, gigabytes: Double)] = []
+    private var book: [String: String] = [:]
     private var asked: [String: Int] = [:]
     private(set) var port = 0
 
@@ -21,10 +23,19 @@ private final class StandIn: @unchecked Sendable {
 
     var base: URL { RunnerEndpoints.local(port: port) }
 
-    func start() async -> Bool {
+    /// How it behaves from now on, and what it says to which path. One that refuses stops listening, and listens
+    /// again on the same port when told to do anything else.
+    func set(_ manner: Manner, _ book: [String: String]) async -> Bool {
+        queue.sync { (self.manner, self.book) = (manner, book) }
+        if manner == .refuses { stop(); return true }
+        return listener == nil ? await start() : true
+    }
+
+    private func start() async -> Bool {
         let parameters = NWParameters.tcp
-        parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
+        parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: NWEndpoint.Port(rawValue: UInt16(port)) ?? .any)
         parameters.acceptLocalOnly = true
+        parameters.allowLocalEndpointReuse = true
         guard let listener = try? NWListener(using: parameters) else { return false }
         self.listener = listener
         listener.newConnectionHandler = { [weak self] connection in
@@ -50,19 +61,9 @@ private final class StandIn: @unchecked Sendable {
         }
     }
 
-    /// How it behaves from now on. One that refuses stops listening for good.
-    func set(_ manner: Manner, loaded: [(name: String, gigabytes: Double)]) {
-        if manner == .refuses { stop() }
-        queue.sync { (self.manner, self.loaded) = (manner, loaded) }
-    }
-
-    /// Which paths were asked for since the last time, and how often.
-    func takeAsked() -> [String: Int] {
-        queue.sync {
-            defer { asked = [:] }
-            return asked
-        }
-    }
+    /// Which paths have been asked for, and how often.
+    var requests: [String: Int] { queue.sync { asked } }
+    func forget() { queue.sync { asked = [:] } }
 
     private func read(_ connection: NWConnection, _ before: Data) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] data, _, done, error in
@@ -79,145 +80,152 @@ private final class StandIn: @unchecked Sendable {
 
     private func answer(_ path: String, on connection: NWConnection) {
         asked[path, default: 0] += 1
-        let body = manner == .garbage ? Data("<html>hello { ".utf8) : body(path)
-        var head = "HTTP/1.1 \(body == nil || manner == .stranger ? "404 Not Found" : "200 OK")\r\nContent-Type: application/json\r\n"
-        let sent = manner == .stranger ? Data() : body ?? Data()
-        head += "Content-Length: \(sent.count)\r\n\r\n"
-        let whole = Data(head.utf8) + sent
+        var status = book[path] == nil ? 404 : 200
+        var body = Data((book[path] ?? #"{"error":"not found"}"#).utf8)
+        if case .status(let code) = manner { (status, body) = (code, Data(#"{"error":"made up"}"#.utf8)) }
+        if manner == .garbage { (status, body) = (200, Data("<html>hello { ".utf8)) }
+        let whole = Data("HTTP/1.1 \(status) Made Up\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\n\r\n".utf8) + body
         func send(_ data: Data, then: @escaping () -> Void = {}) { connection.send(content: data, completion: .contentProcessed { _ in then() }) }
+        func send(parts: Int, every step: Double) {
+            let size = whole.count / parts + 1
+            for index in 0..<parts { queue.asyncAfter(deadline: .now() + Double(index) * step) { send(Data(whole.dropFirst(index * size).prefix(size))) } }
+        }
         switch manner {
-        case .well, .garbage, .stranger, .refuses: send(whole)
+        case .well, .garbage, .status, .refuses: send(whole)
+        case .hangsOn(let one): if path != one { send(whole) }
         case .hangs: break
         case .hangsUp: connection.cancel()
         case .late(let seconds): queue.asyncAfter(deadline: .now() + seconds) { send(whole) }
-        case .drops: send(whole.prefix(head.utf8.count + sent.count / 2)) { connection.cancel() }
-        case .drips:
-            // Something every tenth of a second, for longer than an answer may take altogether.
-            let step = max(1, sent.count / 60)
-            for index in 0..<60 {
-                queue.asyncAfter(deadline: .now() + Double(index) * 0.1) {
-                    send(index == 0 ? Data(head.utf8) + sent.prefix(step) : Data(sent.dropFirst(index * step).prefix(step)))
-                }
-            }
+        case .cut: send(whole.dropLast(body.count / 2 + 1)) { connection.cancel() }
+        case .pieces: send(parts: 12, every: 0.025)
+        case .drips: send(parts: 60, every: 0.1)
         }
-    }
-
-    private func body(_ path: String) -> Data? {
-        func size(_ gigabytes: Double) -> Int { Int(gigabytes * 1e9) }
-        let onDisk = loaded + [("\(kind.rawValue)-shelf-a", 9), ("\(kind.rawValue)-shelf-b", 2)]
-        let answer: [String: Any]
-        switch (kind, path) {
-        case (.ollama, "/api/ps"): answer = ["models": loaded.map { ["name": $0.name, "size": size($0.gigabytes), "size_vram": size($0.gigabytes)] }]
-        case (.ollama, "/api/tags"): answer = ["models": onDisk.map { ["name": $0.name, "size": size($0.gigabytes)] }]
-        case (.ollama, "/api/version"): answer = ["version": "0.12.6"]
-        case (.lmStudio, "/api/v1/models"):
-            let names = Set(loaded.map(\.name))
-            answer = ["models": onDisk.map { ["key": $0.name, "size_bytes": size($0.gigabytes), "loaded_instances": names.contains($0.name) ? [["id": $0.name]] : []] as [String: Any] }]
-        case (.llamaCpp, "/v1/models"):
-            let names = Set(loaded.map(\.name))
-            answer = ["data": onDisk.map { ["id": $0.name, "owned_by": "llamacpp", "status": ["value": names.contains($0.name) ? "loaded" : "unloaded"], "meta": ["size": size($0.gigabytes)]] as [String: Any] }]
-        case (.llamaCpp, "/props"): answer = ["build_info": "b6123-0a1b2c3d", "default_generation_settings": ["n_ctx": 8192]]
-        default: return nil
-        }
-        return try? JSONSerialization.data(withJSONObject: answer, options: [.sortedKeys])
     }
 }
 
-/// `--self-test models`, the part about rounds: made-up runners that are slow, stuck or broken, asked at the same
-/// moment by the model as the page uses it and by one that shows nothing until everybody has answered or timed out.
-/// When a round is over the two must agree. Until then the page may only be told more, never less.
+/// `--self-test models`, the part about rounds. Stand-ins that give recorded answers, well or badly, are asked at
+/// the same moment by the model as the page uses it and by one that shows nothing until everybody has answered or
+/// timed out. Whenever a round is over the two must be the same in everything, colours included. Before that, only
+/// the very first round may show anything new, once, and nothing may act on it.
 @MainActor
 enum RunnersRoundTest {
     typealias Result = (name: String, ok: Bool, got: Any)
+    private typealias Book = [String: String]
+
+    // What a runner has to say, by path.
+    nonisolated private static let ollama: Book = ["/api/ps": RunnerFixtures.ollamaPS, "/api/tags": RunnerFixtures.ollamaTags, "/api/version": #"{"version":"0.12.6"}"#]
+    nonisolated private static let ollamaOther = ollama.merging(["/api/ps": RunnerFixtures.ollamaPSOld]) { $1 }
+    nonisolated private static let ollamaSparse = ollama.merging(["/api/ps": RunnerFixtures.ollamaPSSparse]) { $1 }
+    nonisolated private static let ollamaIdle = ollama.merging(["/api/ps": #"{"models":[]}"#]) { $1 }
+    nonisolated private static let lmStudio: Book = ["/api/v1/models": RunnerFixtures.lmStudioV1]
+    nonisolated private static let lmStudioOlder: Book = ["/api/v0/models": RunnerFixtures.lmStudioV0]
+    nonisolated private static let lmStudioPlain: Book = ["/v1/models": RunnerFixtures.mlxModels]
+    nonisolated private static let llama: Book = ["/v1/models": RunnerFixtures.llamaModels, "/props": #"{"build_info":"b6123-0a1b2c3d","default_generation_settings":{"n_ctx":8192}}"#]
+    nonisolated private static let llamaRouter: Book = ["/v1/models": RunnerFixtures.llamaRouter]
+    nonisolated private static let mlx: Book = ["/v1/models": RunnerFixtures.mlxModels]
 
     private struct Round {
         var manners: [StandIn.Manner]
-        /// What Ollama, LM Studio and llama.cpp have loaded.
-        var loaded: [[(name: String, gigabytes: Double)]] = [[("harbor:70b", 40), ("tidepool:8b", 5)], [("quince-27b", 15)], [("juniper-14b", 8)]]
+        /// What Ollama, LM Studio and the local server have to say.
+        var books: [Book]
+
+        init(_ one: StandIn.Manner, _ two: StandIn.Manner, _ three: StandIn.Manner, _ books: [Book] = [ollama, lmStudio, llama]) {
+            (manners, self.books) = ([one, two, three], books)
+        }
     }
 
     private struct Condition {
         var name: String
         var rounds: [Round]
         var processes: [RunnerKind] = [.ollama, .lmStudio, .llamaCpp]
-        /// What the page must do before the first round is over: show something, show nothing, or either (one that is
-        /// merely late can still be in time to be shown with the rest, when the Mac is busy).
+        /// Whether something must be shown before the first round is over, or must not. Nil is either: one that is
+        /// merely late can still be in time to be shown with the rest, when the Mac is busy.
         var early: Bool?
-        /// Models come to light while others are shown or still stand. They take their places by size, as any newly
-        /// loaded model does, and the colours that are left, so which colour is whose depends on who spoke first.
-        var brings = false
-
-        init(_ name: String, _ manners: StandIn.Manner..., processes: [RunnerKind] = [.ollama, .lmStudio, .llamaCpp], early: Bool?, brings: Bool = false) {
-            self.init(name, rounds: Array(repeating: Round(manners: manners), count: 3), processes: processes, early: early, brings: brings)
-        }
-
-        init(_ name: String, rounds: [Round], processes: [RunnerKind] = [.ollama, .lmStudio, .llamaCpp], early: Bool?, brings: Bool = false) {
-            (self.name, self.rounds, self.processes, self.early, self.brings) = (name, rounds, processes, early, brings)
-        }
+        /// Which of the three answer in the end, round by round, where that is not left to the comparison.
+        var answering: [[Bool]] = []
+        var isMLX = false
+        /// The page is closed right after it was opened, so nobody asks again until the round is long over.
+        var closes = false
+        /// What Ollama says from the moment something is shown.
+        var turns: Book?
     }
 
     private static var conditions: [Condition] {
-        var moved = Round(manners: [.hangs, .well, .well])
-        moved.loaded[1] = [("quince-27b", 15), ("sorrel-14b", 11)]
-        var quietDesk = Round(manners: [.well, .hangs, .refuses])
-        quietDesk.loaded[0] = []
-        return [
-            Condition("all answer", .well, .well, .well, early: nil),
-            Condition("Ollama hangs", .hangs, .well, .well, early: true),
-            Condition("LM Studio hangs", .well, .hangs, .well, early: true),
-            Condition("the local server hangs", .well, .well, .hangs, early: true),
-            Condition("something that is no runner hangs on the local port", .well, .refuses, .hangs, processes: [.ollama], early: true),
-            Condition("one hangs and nobody else is there", .refuses, .refuses, .hangs, processes: [], early: false),
-            Condition("all are 0.3 s late", .late(0.3), .late(0.3), .late(0.3), early: nil),
-            Condition("Ollama is 0.8 s late, with the largest model", .late(0.8), .well, .well, early: nil, brings: true),
-            Condition("LM Studio is 0.8 s late", .well, .late(0.8), .well, early: nil, brings: true),
-            Condition("the local server is 0.8 s late", .well, .well, .late(0.8), early: nil, brings: true),
-            Condition("two are late, one after the other", .well, .late(0.5), .late(0.9), early: nil, brings: true),
-            Condition("LM Studio refuses", .well, .refuses, .well, early: nil),
-            Condition("Ollama refuses and has no process", .refuses, .well, .well, processes: [.lmStudio, .llamaCpp], early: nil),
-            Condition("all refuse", .refuses, .refuses, .refuses, early: false),
-            Condition("Ollama drips its answer", .drips, .well, .well, early: true),
-            Condition("the local server drips its answer", .well, .well, .drips, early: true),
-            Condition("Ollama drops half way", .drops, .well, .well, early: nil),
-            Condition("LM Studio drops half way", .well, .drops, .well, early: nil),
-            Condition("Ollama answers garbage and LM Studio hangs", .garbage, .hangs, .well, early: true),
-            Condition("LM Studio answers garbage", .well, .garbage, .well, early: nil),
-            Condition("a stranger on the local port, and Ollama hangs up", .hangsUp, .well, .stranger, early: nil),
-            Condition("nothing is loaded, and LM Studio hangs", rounds: Array(repeating: quietDesk, count: 3), early: true),
-            Condition("Ollama hangs in the second round, while LM Studio loads a model", rounds: [Round(manners: [.well, .well, .well]), moved, Round(manners: [.well, .well, .well])], early: nil, brings: true),
+        func three(_ one: StandIn.Manner, _ two: StandIn.Manner, _ three: StandIn.Manner) -> [Round] { Array(repeating: Round(one, two, three), count: 3) }
+        var all = [
+            Condition(name: "all answer", rounds: three(.well, .well, .well), answering: [[true, true, true]]),
+            Condition(name: "Ollama hangs", rounds: three(.hangs, .well, .well), early: true, answering: [[false, true, true]]),
+            Condition(name: "LM Studio, with the largest model, hangs", rounds: three(.well, .hangs, .well), early: true, answering: [[true, false, true]]),
+            Condition(name: "the local server hangs", rounds: three(.well, .well, .hangs), early: true, answering: [[true, true, false]]),
+            Condition(name: "only Ollama's list on disk hangs", rounds: three(.hangsOn("/api/tags"), .well, .well), early: true, answering: [[true, true, true]]),
+            Condition(name: "something that is no runner hangs on the local port", rounds: three(.well, .refuses, .hangs), processes: [.ollama], early: true),
+            Condition(name: "one hangs and nobody else is there", rounds: three(.refuses, .refuses, .hangs), processes: [], early: false),
+            Condition(name: "all refuse", rounds: three(.refuses, .refuses, .refuses), early: false, answering: [[false, false, false]]),
+            Condition(name: "all are late", rounds: three(.late(0.3), .late(0.3), .late(0.3)), answering: [[true, true, true]]),
+            Condition(name: "two are late, one after the other, the largest model in between", rounds: three(.well, .late(0.4), .late(0.7)), answering: [[true, true, true]]),
+            Condition(name: "Ollama drips and never ends", rounds: three(.drips, .well, .well), early: true, answering: [[false, true, true]]),
+            Condition(name: "nothing is loaded, and LM Studio hangs", rounds: Array(repeating: Round(.well, .hangs, .refuses, [ollamaIdle, lmStudio, llama]), count: 3), early: true),
+            Condition(name: "LM Studio wants a token, and Ollama hangs", rounds: three(.hangs, .status(401), .well), early: true, answering: [[false, true, true]]),
+            // Every way through the early look, in and out.
+            Condition(name: "Ollama answers, hangs, dies and comes back, while LM Studio hangs, answers and hangs", rounds: [
+                Round(.well, .hangs, .well), Round(.hangs, .well, .well), Round(.refuses, .well, .well), Round(.well, .hangs, .well, [ollamaOther, lmStudio, llamaRouter]), Round(.well, .well, .well),
+            ], early: true, answering: [[true, false, true], [false, true, true], [false, true, true], [true, false, true], [true, true, true]]),
+            Condition(name: "the page is closed during the first round and opened later", rounds: [Round(.well, .hangs, .well), Round(.well, .well, .well)], early: true, answering: [[true, false, true], [true, true, true]], closes: true),
+            Condition(name: "another model is loaded during the early look", rounds: [Round(.well, .hangs, .well), Round(.well, .hangs, .well, [ollamaOther, lmStudio, llama])], early: true, turns: ollamaOther),
+            Condition(name: "everything is unloaded during the early look", rounds: [Round(.well, .well, .hangs), Round(.well, .well, .hangs, [ollamaIdle, lmStudio, llama])], early: true, turns: ollamaIdle),
+            Condition(name: "an answer from the round before comes during the next", rounds: [Round(.well, .late(1.8), .well), Round(.well, .late(0.5), .well, [ollamaOther, lmStudioOlder, llama])], early: true, answering: [[true, false, true], [true, true, true]]),
             // Long enough for a silent address to be left alone and tried again, and for the list on disk to be due.
-            Condition("twelve rounds, with one that hangs in the first", rounds: [Round(manners: [.well, .hangs, .well])] + Array(repeating: Round(manners: [.well, .well, .well]), count: 11), processes: [.ollama, .llamaCpp], early: true),
+            Condition(name: "twelve rounds, with one that hangs in the first", rounds: [Round(.well, .hangs, .well)] + Array(repeating: Round(.well, .well, .well), count: 11), processes: [.ollama, .llamaCpp], early: true),
         ]
+        // Each runner's recorded answers, sent badly, while the other two are well.
+        let recorded: [(name: String, place: Int, book: Book)] = [
+            ("Ollama's", 0, ollama), ("Ollama's older", 0, ollamaOther), ("Ollama's with fields missing", 0, ollamaSparse),
+            ("LM Studio's", 1, lmStudio), ("LM Studio's older", 1, lmStudioOlder), ("LM Studio's plain", 1, lmStudioPlain),
+            ("llama.cpp's", 2, llama), ("llama.cpp's with no model of its own", 2, llamaRouter), ("MLX's", 2, mlx),
+        ]
+        let ways: [(name: String, manner: StandIn.Manner, read: Bool)] = [
+            ("slowly", .late(0.35), true), ("in pieces", .pieces, true), ("cut short", .cut, false), ("as an error", .status(500), false), ("as something else", .garbage, false), ("not at all, the line dropped", .hangsUp, false),
+        ]
+        for one in recorded {
+            for way in ways {
+                var manners = [StandIn.Manner.well, .well, .well], books = [ollama, lmStudio, llama], answering = [true, true, true]
+                (manners[one.place], books[one.place], answering[one.place]) = (way.manner, one.book, way.read)
+                all.append(Condition(name: "\(one.name) answer sent \(way.name)", rounds: [Round(manners[0], manners[1], manners[2], books)], answering: [answering], isMLX: one.book == mlx))
+            }
+        }
+        return all
     }
 
     static func run() async -> [Result] {
         // The first request a program makes takes far longer than the rest, which is not what is being tested.
         let first = StandIn(.ollama)
-        if await first.start() { _ = await RunnerReader.ollama(base: first.base, installed: true, version: true) }
+        if await first.set(.well, ollama) { _ = await RunnerReader.ollama(base: first.base, installed: true, version: true) }
         first.stop()
         // Eight at a time: all at once they would be the busy Mac themselves.
         var waiting = Array(conditions.enumerated())[...]
-        return await withTaskGroup(of: (Int, [Result]).self) { group in
+        return await withTaskGroup(of: (Int, Result).self) { group in
             func next() {
                 if let (index, condition) = waiting.popFirst() { group.addTask { (index, await run(condition)) } }
             }
             for _ in 0..<8 { next() }
-            var all: [Int: [Result]] = [:]
-            for await (index, results) in group {
-                all[index] = results
+            var all: [Int: Result] = [:]
+            for await (index, result) in group {
+                all[index] = result
                 next()
             }
-            return all.sorted { $0.key < $1.key }.flatMap(\.value)
+            return all.sorted { $0.key < $1.key }.map(\.value)
         }
     }
 
-    private static func run(_ condition: Condition) async -> [Result] {
-        let servers = [StandIn(.ollama), StandIn(.lmStudio), StandIn(.llamaCpp)]
+    private static func run(_ condition: Condition) async -> Result {
+        let servers = [StandIn(.ollama), StandIn(.lmStudio), StandIn(condition.isMLX ? .mlx : .llamaCpp)]
         defer { servers.forEach { $0.stop() } }
+        // Every one listens first, so that even one that refuses has a port of its own.
         for server in servers {
-            guard await server.start() else { return [("rounds: \(condition.name): a stand-in could not listen on 127.0.0.1", false, "")] }
+            guard await server.set(.well, [:]) else { return ("rounds: \(condition.name)", false, "a stand-in could not listen on 127.0.0.1") }
         }
-        let endpoints = RunnerEndpoints(ollama: servers[0].base, lmStudio: servers[1].base, local: servers[2].base)
+        var endpoints = RunnerEndpoints(ollama: servers[0].base, lmStudio: servers[1].base, local: servers[2].base)
+        if condition.isMLX { (endpoints.localKind, endpoints.localModel) = (.mlx, "thistle-community/Juniper-14B-4bit") }
         let page = RunnersModel(endpoints: endpoints), whole = RunnersModel(endpoints: endpoints, patience: nil)
         // No such processes: numbers past the highest macOS gives out.
         let names: [RunnerKind: String] = [.ollama: "ollama", .lmStudio: "LM Studio", .llamaCpp: "llama-server"]
@@ -225,93 +233,75 @@ enum RunnersRoundTest {
             ProcessUsage(pid: 900_001 + Int32(index), ppid: 1, name: names[kind] ?? "", path: nil, cpu: 0.1, memory: 3_000_000_000, parentName: nil)
         }
 
-        var wrong: [String] = []
-        func expect(_ ok: Bool, _ what: String) { if !ok { wrong.append(what) } }
-        var shownEarly = 0.0
-        // On a very busy Mac even the ones that are well can answer far apart, which is then the same thing.
-        var apart = condition.brings
-        for (index, round) in condition.rounds.enumerated() {
+        var wrong: [String] = [], shownAfter = ""
+        func expect(_ ok: Bool, _ what: @autoclosure () -> String) { if !ok { wrong.append(what()) } }
+        // What comes after a wrong round says nothing.
+        for (index, round) in condition.rounds.enumerated() where wrong.isEmpty {
             let label = "round \(index + 1)"
-            for (server, (manner, loaded)) in zip(servers, zip(round.manners, round.loaded)) { server.set(manner, loaded: loaded) }
-            let before = page.picture, wholeBefore = whole.picture, sidebar = page.sidebarValue
+            for (server, (manner, book)) in zip(servers, zip(round.manners, round.books)) {
+                server.forget()
+                expect(await server.set(manner, book), "\(label): \(server.kind.title) could not listen again")
+            }
+            let before = page.picture, wholeBefore = whole.picture, sidebar = page.sidebarValue, count = page.loadedCount
             page.refresh(among: processes)
             whole.refresh(among: processes)
             let started = Date()
-            var steps: [RunnersModel.Picture] = []
+            var steps: [RunnersModel.Picture] = [], turned = false, again = condition.closes ? 3 : 0
             while page.asking || whole.asking, Date().timeIntervalSince(started) < 20 {
-                // A second call while a round is under way must not start another: the requests are counted below.
-                if page.asking { page.refresh(among: processes) }
-                if whole.asking { whole.refresh(among: processes) }
+                // Asked again while a round is under way, as the page does. The requests are counted below.
+                if again < 3 {
+                    again += 1
+                    if page.asking { page.refresh(among: processes) }
+                    if whole.asking { whole.refresh(among: processes) }
+                }
                 if page.asking {
-                    let now = page.picture
-                    if let now, now != steps.last, index == 0 || now != before {
-                        if index == 0, steps.isEmpty { shownEarly = Date().timeIntervalSince(started) }
+                    if let now = page.picture, now != before, now != steps.last {
+                        if steps.isEmpty { shownAfter = ", shown after \(Int(Date().timeIntervalSince(started) * 1000)) ms" }
                         steps.append(now)
                     }
-                    expect(page.sidebarValue == sidebar, "\(label): the sidebar changed before the round was over")
+                    // Speed pressed on whatever is there to press.
+                    if index == 0, let model = page.picture?.loaded.first(where: \.model.generates) { page.measureSpeed(model.id) }
+                    expect(page.speeds.isEmpty, "\(label): Speed ran on an early look")
+                    expect(page.sidebarValue == sidebar && page.loadedCount == count, "\(label): the sidebar changed before the round was over")
+                    expect(index > 0 || page.explainText(memory: nil) == nil, "\(label): Explain was told half")
                     expect(!whole.asking || whole.picture == wholeBefore, "\(label): the one that waits did not wait")
                 }
+                // Not before both have had the old answer.
+                if let turns = condition.turns, !turned, index == 0, !steps.isEmpty, servers[0].requests["/api/ps"] == 2 { turned = await servers[0].set(.well, turns) }
                 try? await Task.sleep(for: .milliseconds(4))
             }
             guard !page.asking, !whole.asking, let end = page.picture, let same = whole.picture else {
                 wrong.append("\(label): it never ended")
                 break
             }
+            expect(condition.turns == nil || turned || index > 0, "\(label): the change never came")
 
-            // Over: the two agree, in everything that is shown and in what was asked.
-            func answering(_ picture: RunnersModel.Picture) -> Int { picture.runners.filter(\.answering).count }
-            if index == 0, steps.contains(where: { answering($0) < answering(end) }) { apart = true }
-            var plain = end, reference = same
-            if apart {
-                for place in plain.loaded.indices { plain.loaded[place].tone = 0 }
-                for place in reference.loaded.indices { reference.loaded[place].tone = 0 }
-                expect(Set(end.loaded.map(\.tone)).count == end.loaded.count, "\(label): two models share a colour")
+            // Over: the same in everything that is shown, colours included, and in what was asked.
+            expect(end == same, "\(label): settled on something else: \(end) and not \(same)")
+            expect(page.readings == whole.readings && page.sidebarValue == whole.sidebarValue && page.loadedCount == whole.loadedCount, "\(label): settled differently underneath")
+            expect(page.explainText(memory: nil) == whole.explainText(memory: nil) && page.explainText(memory: nil) != nil && !end.waiting && page.early == nil, "\(label): the early look did not end")
+            if condition.answering.count > index || condition.answering.count == 1 {
+                let expected = condition.answering[min(index, condition.answering.count - 1)]
+                let answered = servers.map { server in page.readings?.contains { $0.base == server.base && $0.answered } == true }
+                expect(answered == expected, "\(label): answered: \(answered) and not \(expected)")
             }
-            expect(plain == reference, "\(label): settled on something else: \(plain) and not \(reference)")
-            expect(page.readings == whole.readings && page.sidebarValue == whole.sidebarValue && page.loadedCount == whole.loadedCount && !page.waiting, "\(label): settled differently underneath")
-            for (server, manner) in zip(servers, round.manners) {
-                let asked = server.takeAsked()
+            for (server, manner) in zip(servers, round.manners) where manner != .hangsUp {
                 // On a busy Mac a request to one that hangs can run out of time before it is even sent, and macOS
-                // itself asks again when the other end hangs up.
-                let unsent = manner == .hangs || manner == .drips
-                expect(asked.values.allSatisfy { $0 == 2 || (unsent && $0 == 1) || (manner == .hangsUp && $0 % 2 == 0) }, "\(label): \(server.kind.title) was not asked the same by both: \(asked)")
+                // itself asks again, as often as it likes, when the other end hangs up.
+                let unsent = manner == .hangs || manner == .drips, asked = server.requests
+                expect(asked.values.allSatisfy { $0 == 2 || (unsent && $0 == 1) }, "\(label): \(server.kind.title) was not asked the same by both: \(asked)")
             }
 
-            // Not over yet: told more, never less.
+            // Before that: one early look at most, in the first round only, that says no more than is known.
+            expect(steps.count <= (index == 0 ? 1 : 0), "\(label): the page changed \(steps.count) times before the round was over")
             if index == 0, let early = condition.early { expect(steps.isEmpty != early, "\(label): \(steps.count) steps before the end") }
             for step in steps {
-                expect(!step.runners.isEmpty, "\(label): no runner found, while one was still being waited for")
-                expect(step.waiting == (index == 0) && !end.waiting, "\(label): waiting is \(step.waiting)")
-                if index == 0 {
-                    expect(step.runners.allSatisfy { $0.answering || $0.waiting }, "\(label): called silent before the round was over: \(step.runners)")
-                    expect(Set(step.runners.map(\.kind)).isSuperset(of: condition.processes), "\(label): a runner whose processes are there is missing")
-                } else {
-                    let was = before?.runners ?? []
-                    expect(was.allSatisfy { old in step.runners.contains { $0.id == old.id && $0.answering == old.answering } } && step.runners.allSatisfy { !$0.waiting }, "\(label): a runner changed its state before the round was over")
-                    // A model may only go when its own runner has said so.
-                    let gone = (before?.loaded ?? []).filter { old in !step.loaded.contains { $0.id == old.id } }
-                    expect(gone.allSatisfy { old in end.runners.contains { $0.kind == old.model.runner && $0.answering } && !end.loaded.contains { $0.id == old.id } }, "\(label): models gone before the round was over: \(gone.map(\.id))")
-                }
-                if index == 0, !apart { expect(step.loaded == end.loaded && step.installed == end.installed, "\(label): a model moved") }
+                expect(step.waiting && !step.runners.isEmpty && step.runners.allSatisfy { $0.answering != $0.waiting }, "\(label): called silent before the round was over: \(step.runners)")
+                expect(Set(step.runners.map(\.kind)).isSuperset(of: condition.processes), "\(label): a runner whose processes are there is missing")
+                expect(step.runners.contains(where: \.answering) && step.runners.filter(\.answering).allSatisfy(end.runners.contains), "\(label): a runner that had answered is missing or changed")
+                expect(step.loaded.map(\.model) == end.loaded.map(\.model).filter(step.loaded.map(\.model).contains) && step.installed == end.installed.filter(step.installed.contains), "\(label): two that were shown changed places, or one went away")
             }
-            let line = [before].compactMap { $0 } + steps + [end]
-            for (one, next) in zip(line, line.dropFirst()) {
-                for old in one.loaded { if let new = next.loaded.first(where: { $0.id == old.id }) { expect(new.tone == old.tone, "\(label): \(old.id) changed colour") } }
-                expect(inOrder(one.loaded.map(\.id), next.loaded.map(\.id)) && inOrder(one.installed.map(\.id), next.installed.map(\.id)) && inOrder(one.runners.map(\.id), next.runners.map(\.id)), "\(label): two that were shown changed places")
-            }
-            if index == 1, condition.rounds[1].manners[0] == .hangs, condition.rounds[0].manners[0] == .well {
-                expect(steps.contains { step in step.loaded.contains { $0.model.name == "sorrel-14b" } && step.loaded.contains { $0.model.name == "harbor:70b" } }, "\(label): one that hangs held up what another had to say")
-            }
-            // What comes after a wrong round says nothing.
-            if !wrong.isEmpty { break }
         }
-        let early = shownEarly > 0 ? ", shown after \(Int(shownEarly * 1000)) ms" : ""
-        return [("rounds: \(condition.name)\(early)", wrong.isEmpty, wrong.prefix(4).joined(separator: "; "))]
-    }
-
-    /// Whether those in both lists come in the same order in both.
-    private static func inOrder(_ one: [String], _ other: [String]) -> Bool {
-        let both = Set(one).intersection(other)
-        return one.filter(both.contains) == other.filter(both.contains)
+        return ("rounds: \(condition.name)\(shownAfter)", wrong.isEmpty, wrong.prefix(4).joined(separator: "; "))
     }
 }

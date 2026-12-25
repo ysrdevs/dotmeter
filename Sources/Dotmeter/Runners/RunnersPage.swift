@@ -53,10 +53,11 @@ struct RunnersPage: View {
     static func subtitle(_ picture: RunnersModel.Picture?) -> String {
         guard let picture else { return "Looking for runners" }
         guard let first = picture.runners.first else { return "No runner found" }
+        // An early look claims no totals.
+        if picture.waiting { return "Looking for more runners" }
         var parts = [picture.runners.count == 1 ? first.kind.title + (first.version.map { " \($0)" } ?? "") : "\(picture.runners.count) runners"]
-        if !picture.loaded.isEmpty || !picture.waiting { parts.append(picture.loaded.isEmpty ? "nothing loaded" : "\(picture.loaded.count) loaded") }
+        parts.append(picture.loaded.isEmpty ? "nothing loaded" : "\(picture.loaded.count) loaded")
         if !picture.installed.isEmpty { parts.append("\(picture.installed.count) on disk") }
-        if picture.waiting { parts.append("still looking") }
         return parts.joined(separator: " · ")
     }
 }
@@ -109,8 +110,10 @@ enum RunnersMeter {
         let sofar = picture.waiting ? " so far" : ""
         let status = count == 0 ? "No models loaded\(sofar); \(Format.bytes(free)) free" : "\(RunnerMath.loadedPhrase(count))\(sofar), \(unknown ? "size not reported" : Format.bytes(held)); \(Format.bytes(free)) free"
 
-        var footer: MeterFooter = .success(picture.waiting ? "Waiting for the other runners to answer." : count == 0 ? "Nothing is loaded, so no memory is held by models." : "Loaded and ready. \(Format.bytes(free)) is free for more.")
-        if memory.pressure != .normal, let largest = sized.first {
+        var footer: MeterFooter = .success(count == 0 ? "Nothing is loaded, so no memory is held by models." : "Loaded and ready. \(Format.bytes(free)) is free for more.")
+        if picture.waiting {
+            footer = .suggestion(icon: .symbol("clock.fill"), rgb: PX.teal, text: "Waiting for the other runners to answer.", action: nil)
+        } else if memory.pressure != .normal, let largest = sized.first {
             footer = .suggestion(icon: .symbol("exclamationmark.triangle.fill"), rgb: PX.orange, text: "Memory is tight. \(largest.model.title) holds \(Format.bytes(largest.model.size ?? 0)).", action: nil)
         } else if let next = picture.loaded.filter({ ($0.model.expires ?? .distantFuture).timeIntervalSince(now) < 366 * 86_400 }).min(by: { ($0.model.expires ?? .distantFuture) < ($1.model.expires ?? .distantFuture) }),
                   let wording = RunnerMath.unloads(next.model.expires, now: now) {
@@ -190,7 +193,7 @@ struct LoadedModelsPanel: View {
     var loaded: [RunnersModel.Loaded]
     /// No runner is answering, so nothing can be said about what is loaded.
     var quiet: Bool
-    /// Some runner has yet to answer for the first time.
+    /// An early look: some runner has yet to answer, so rows may still move and nothing can be timed.
     var waiting: Bool
     var now: Date
     var width: CGFloat
@@ -218,7 +221,7 @@ struct LoadedModelsPanel: View {
                         EmptyLine(text: quiet ? "The runner is not answering, so what it has loaded cannot be read." : waiting ? "Nothing is loaded so far. Another runner has yet to answer." : "Nothing is loaded. A model loads when something asks it a question.")
                     }
                     ForEach(loaded) { entry in
-                        LoadedModelRow(entry: entry, speed: runners.speeds[entry.id], busy: runners.isMeasuring, now: now, wide: isWide) {
+                        LoadedModelRow(entry: entry, speed: runners.speeds[entry.id], busy: waiting || runners.isMeasuring, now: now, wide: isWide) {
                             runners.measureSpeed(entry.id)
                         }
                     }
@@ -233,7 +236,7 @@ struct LoadedModelsPanel: View {
 private struct LoadedModelRow: View {
     var entry: RunnersModel.Loaded
     var speed: RunnersModel.Speed?
-    /// Some model is being timed, this one or another.
+    /// Some model is being timed, this one or another, or the page is still an early look.
     var busy: Bool
     var now: Date
     var wide: Bool
@@ -397,7 +400,7 @@ struct InstalledModelsPanel: View {
     var installed: [RunnerModel]
     /// Ids of the models that are in memory, to mark them here.
     var loaded: Set<String>
-    /// Some runner has yet to answer for the first time.
+    /// An early look: some runner has yet to answer.
     var waiting: Bool
     var columns: Int
     var width: CGFloat
