@@ -76,7 +76,7 @@ struct ClaudeClient {
             "output_config": outputConfig,
         ]
         if useFallbacks { body["fallbacks"] = "default" }
-        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        request.httpBody = JSON.request(body)
 
         let (bytes, response) = try await URLSession.shared.bytes(for: request)
         guard let http = response as? HTTPURLResponse else { throw ClaudeError.stream("No response from Anthropic.") }

@@ -90,7 +90,7 @@ struct OpenAIClient {
         request.timeoutInterval = 180
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("Bearer " + apiKey, forHTTPHeaderField: "Authorization")
-        request.httpBody = try JSONSerialization.data(withJSONObject: Self.body(model: model, effort: effort, system: system, messages: messages, format: format))
+        request.httpBody = JSON.request(Self.body(model: model, effort: effort, system: system, messages: messages, format: format))
 
         let (bytes, response) = try await URLSession.shared.bytes(for: request)
         guard let http = response as? HTTPURLResponse else { throw OpenAIError.stream("No response from OpenAI.") }
