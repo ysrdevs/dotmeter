@@ -16,7 +16,15 @@ final class PortSampler {
 
     private static let tool = "/usr/bin/nettop"
     /// One sample, every TCP socket under its process, as CSV, numeric.
-    private static let arguments = ["-L", "1", "-n", "-x", "-m", "tcp"]
+    static let plain = ["-L", "1", "-n", "-x", "-m", "tcp"]
+    /// The same, with less use of the processor, as the tool's manual puts it: the same rows and columns for a
+    /// tenth of the work or less. Without it a Mac with a thousand more sockets than usual did not get its list in
+    /// the time the tool is given.
+    static let gentle = plain + ["-c"]
+    /// The tool lists 3,073 sockets at the most, the newest, sometimes a hundred or two fewer, and does not say that
+    /// it left any out. The first to go are the ones that have been listening the longest, the system's own among
+    /// them. Nothing in the answer gives it away but its length, so a long one is not believed, well before that.
+    static let mostSockets = 2000
     private static let firewallTool = "/usr/libexec/ApplicationFirewall/socketfilterfw"
     private var readings: [Reading] = []
     private var sampledAt = Date.distantPast
@@ -24,22 +32,66 @@ final class PortSampler {
     private var firewallAt = Date.distantPast
     private(set) var available = true
     private var failures = 0
+    private var retryAt = Date.distantPast
+    private let read: ([String]) -> String?
+    private let clock: () -> Date
 
-    /// The listeners, read again if the last reading is older than `seconds`. Nil until one has worked.
+    /// The self-test puts a made-up tool and clock in place of the real ones.
+    init(read: @escaping ([String]) -> String? = { PortSampler.run(PortSampler.tool, $0) }, clock: @escaping () -> Date = { Date() }) {
+        self.read = read
+        self.clock = clock
+    }
+
+    /// The listeners, read again if the last reading is older than `seconds`. Nil until one has worked, and again
+    /// once the last that did is half a minute old: who can reach this Mac is not something to be out of date about.
+    ///
+    /// Everything else on screen waits while the tool runs, up to three seconds if it hangs. So after a failure it
+    /// is left alone for `seconds`, and from the third in a row for a minute, until it answers again.
     func sample(every seconds: Double) -> [Reading]? {
-        let now = Date()
-        if now.timeIntervalSince(sampledAt) >= seconds - 0.2 {
-            if let text = Self.run(Self.tool, Self.arguments) {
-                readings = Self.parse(text)
+        let now = clock()
+        if now.timeIntervalSince(sampledAt) >= seconds - 0.2, now >= retryAt {
+            if let found = list(now) {
+                readings = found
                 sampledAt = now
                 failures = 0
                 available = true
             } else {
                 failures += 1
                 if failures >= 3 { available = false }
+                retryAt = clock().addingTimeInterval(available ? seconds : 60)
             }
         }
-        return sampledAt == .distantPast ? nil : readings
+        return now.timeIntervalSince(sampledAt) < 30 ? readings : nil
+    }
+
+    /// The listeners as the tool gives them, read twice when the first answer may be short. Now and then an answer
+    /// leaves out the hundred oldest sockets or so, more often on a Mac with many, whichever way the tool is
+    /// asked, and nothing in it says so. So a listener that is gone since the last list has to be gone from two
+    /// answers running, and a list with none before it to hold it against is made of two.
+    ///
+    /// An answer that is not a list (an error, nothing, another layout) is asked for again without `-c`, once, and
+    /// taken as it comes. A tool that hangs is not asked again.
+    private func list(_ now: Date) -> [Reading]? {
+        guard let text = read(Self.gentle) else { return nil }
+        guard let found = Self.parse(text) else { return read(Self.plain).flatMap(Self.parse).flatMap(Self.whole) }
+        guard let first = Self.whole(found) else { return nil }
+        if now.timeIntervalSince(sampledAt) < 30, Self.merged(first, readings) == first { return first }
+        return read(Self.gentle).flatMap(Self.parse).flatMap(Self.whole).map { Self.merged(first, $0) }
+    }
+
+    /// The listeners of an answer, or nil if it is so long that some may be missing: a list this cannot vouch for
+    /// must not pass for a Mac where nothing is listening.
+    static func whole(_ answer: (listeners: [Reading], sockets: Int)) -> [Reading]? {
+        answer.sockets < mostSockets ? answer.listeners : nil
+    }
+
+    /// What either list has. A port one of them has as reachable is reachable.
+    static func merged(_ one: [Reading], _ other: [Reading]) -> [Reading] {
+        var all: [String: Reading] = [:]
+        for reading in one + other {
+            all["\(reading.pid):\(reading.port)", default: reading].exposed = reading.exposed || all["\(reading.pid):\(reading.port)"]?.exposed == true
+        }
+        return all.values.sorted { ($0.port, $0.pid) < ($1.port, $1.pid) }
     }
 
     /// Whether the macOS firewall is on, asked of its own tool at most once a minute. Nil if it would not say.
@@ -60,14 +112,20 @@ final class PortSampler {
     /// One entry per process and port: the IPv4 and IPv6 sockets of one listener are the same thing to a person.
     ///
     /// The tool prints a row for each process ("launchd.1") followed by a row for each of its sockets
-    /// ("tcp4 *:22<->*:*" with its state). IPv4 writes the port after a colon, IPv6 after a dot.
-    static func parse(_ text: String) -> [Reading] {
+    /// ("tcp4 *:22<->*:*" with its state). IPv4 writes the port after a colon, IPv6 after a dot. Nil if the heading
+    /// is another: a layout this cannot read must not pass for a Mac where nothing is listening.
+    static func parse(_ text: String) -> (listeners: [Reading], sockets: Int)? {
+        let lines = text.split(whereSeparator: \.isNewline)
+        guard let heading = lines.first, heading.hasPrefix("time,,interface,state,") else { return nil }
+        let columns = heading.split(separator: ",", omittingEmptySubsequences: false).count
         var found: [String: Reading] = [:]
         var owner: (name: String, pid: Int32)?
-        for line in text.split(whereSeparator: \.isNewline) {
+        var sockets = 0
+        for line in lines.dropFirst() {
             let fields = line.split(separator: ",", omittingEmptySubsequences: false)
             guard fields.count >= 4 else { continue }
-            let what = fields[1]
+            // A process name may hold commas, and then its row has as many fields too many.
+            let what = fields.count > columns ? Substring(fields[1...(1 + fields.count - columns)].joined(separator: ",")) : fields[1]
             let v4 = what.hasPrefix("tcp4 "), v6 = what.hasPrefix("tcp6 ")
             guard v4 || v6 else {
                 // A process row: its name, a dot, its number. The name itself may hold dots.
@@ -78,10 +136,11 @@ final class PortSampler {
                 }
                 continue
             }
+            sockets += 1
             guard fields[3] == "Listen", let owner, let arrow = what.range(of: "<->") else { continue }
             let local = what[what.index(what.startIndex, offsetBy: 5)..<arrow.lowerBound]
             guard let mark = local.lastIndex(of: v4 ? ":" : "."), let port = Int(local[local.index(after: mark)...]), port > 0 else { continue }
-            let exposed = !isLoopback(String(local[..<mark])) && fields[2] != "lo0"
+            let exposed = !isLoopback(String(local[..<mark]))
             let key = "\(owner.pid):\(port)"
             if var existing = found[key] {
                 existing.exposed = existing.exposed || exposed
@@ -90,15 +149,19 @@ final class PortSampler {
                 found[key] = Reading(port: port, pid: owner.pid, process: owner.name, exposed: exposed)
             }
         }
-        return found.values.sorted { ($0.port, $0.pid) < ($1.port, $1.pid) }
+        return (found.values.sorted { ($0.port, $0.pid) < ($1.port, $1.pid) }, sockets)
     }
 
-    /// Loopback and link-local-on-loopback addresses answer only to this Mac.
+    /// Loopback and link-local-on-loopback addresses answer only to this Mac. Any other address counts as
+    /// reachable, whatever interface the tool names beside it. That includes one somebody added to the loopback
+    /// interface by hand: unless a Mac is set otherwise, macOS takes a packet for any of its addresses from
+    /// whichever network it came in by, tunnels aside.
     static func isLoopback(_ address: String) -> Bool {
-        address.hasPrefix("127.") || address == "::1" || address == "localhost" || address.hasSuffix("%lo0")
+        address.hasPrefix("127.") || address.hasPrefix("::ffff:127.") || address == "::1" || address == "localhost" || address.hasSuffix("%lo0")
     }
 
-    private static func run(_ tool: String, _ arguments: [String]) -> String? {
+    /// What the tool printed, nothing if it ended with an error, and nil if it had to be stopped or is not there.
+    static func run(_ tool: String, _ arguments: [String], within seconds: Double = 3) -> String? {
         guard FileManager.default.isExecutableFile(atPath: tool) else { return nil }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: tool)
@@ -107,15 +170,16 @@ final class PortSampler {
         process.standardOutput = pipe
         process.standardError = FileHandle.nullDevice
         process.standardInput = FileHandle.nullDevice
+        let started = DispatchTime.now()
         do { try process.run() } catch { return nil }
         // It answers in well under a second. If it ever hangs, it must not take the whole sampler with it.
         let watchdog = DispatchWorkItem { if process.isRunning { process.terminate() } }
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 3, execute: watchdog)
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: started + seconds, execute: watchdog)
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
         watchdog.cancel()
-        guard process.terminationStatus == 0 else { return nil }
-        return String(data: data, encoding: .utf8)
+        if process.terminationReason == .uncaughtSignal, DispatchTime.now() >= started + seconds { return nil }
+        return process.terminationStatus == 0 ? String(data: data, encoding: .utf8) : ""
     }
 }
 

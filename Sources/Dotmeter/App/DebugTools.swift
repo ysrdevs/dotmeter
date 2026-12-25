@@ -110,41 +110,154 @@ enum DebugTools {
             print("\(got == expected ? "ok  " : "FAIL") external address from \(name): \(got ?? "none")")
         }
         // Listening sockets, as nettop prints them: both families of one listener are one entry, a name with
-        // dots or a space survives, loopback is not "reachable", and a connection that is not listening is left out.
+        // dots, a space or a comma survives, loopback is not "reachable", an address added to lo0 is, and a
+        // connection that is not listening is left out.
         let table = """
         time,,interface,state,bytes_in,bytes_out,rx_dupe,rx_ooo,re-tx,rtt_avg,rcvsize,tx_win,tc_class,tc_mgt,cc_algo,P,C,R,W,arch,
-        12:17:16.511582,launchd.1,,,0,0,0,0,0,,,,,,,,,,,,
-        12:17:16.332473,tcp6 *.22<->*.*,,Listen,,,,,,,,,,-,cubic,-,-,-,-,so,
-        12:17:16.525295,tcp4 *:22<->*:*,,Listen,,,,,,,,,,-,cubic,-,-,-,-,so,
-        12:17:17.045982,master.377,,,0,0,0,0,0,,,,,,,,,,,,
-        12:17:16.525659,tcp6 ::1.587<->*.*,lo0,Listen,,,,,,,,,,-,cubic,-,-,-,-,so,
-        12:17:16.525750,tcp4 127.0.0.1:587<->*:*,lo0,Listen,,,,,,,,,,-,cubic,-,-,-,-,so,
-        12:17:17.045991,node.674,,,0,0,0,0,0,,,,,,,,,,,,
-        12:17:16.884328,tcp6 *.3000<->*.*,,Listen,,,,,,,,,,-,cubic,-,-,-,-,so,
-        12:17:17.045995,io.tailscale.ipn.2063,,,0,0,0,0,0,,,,,,,,,,,,
-        12:17:16.884400,tcp4 192.0.2.24:8101<->*:*,utun4,Listen,,,,,,,,,,-,cubic,-,-,-,-,so,
-        12:17:17.045996,Control Center.788,,,0,0,0,0,0,,,,,,,,,,,,
-        12:17:16.884500,tcp6 fe80::1%lo0.5000<->*.*,lo0,Listen,,,,,,,,,,-,cubic,-,-,-,-,so,
-        12:17:17.045999,Safari.901,,,1200,3400,0,0,0,,,,,,,,,,,,
-        12:17:16.883923,tcp4 192.0.2.24:52311<->203.0.113.9:443,en1,Established,1200,3400,0,0,0,12.50 ms,131072,688640,RD,-,cubic,-,-,-,-,ch,
+        12:17:16.332473,launchd.1,,,0,0,0,0,0,,,,,,,,,,,,
+        12:17:16.340392,tcp6 *.22<->*.*,,Listen,,,,,,,,,,-,cubic,-,-,-,-,so,
+        12:17:16.348311,tcp4 *:22<->*:*,,Listen,,,,,,,,,,-,cubic,-,-,-,-,so,
+        12:17:16.356230,master.377,,,0,0,0,0,0,,,,,,,,,,,,
+        12:17:16.364149,tcp6 ::1.587<->*.*,lo0,Listen,,,,,,,,,,-,cubic,-,-,-,-,so,
+        12:17:16.372068,tcp4 127.0.0.1:587<->*:*,lo0,Listen,,,,,,,,,,-,cubic,-,-,-,-,so,
+        12:17:16.379987,node.674,,,0,0,0,0,0,,,,,,,,,,,,
+        12:17:16.387906,tcp6 *.3000<->*.*,,Listen,,,,,,,,,,-,cubic,-,-,-,-,so,
+        12:17:16.395825,io.tailscale.ipn.2063,,,0,0,0,0,0,,,,,,,,,,,,
+        12:17:16.403744,tcp4 192.0.2.24:8101<->*:*,utun4,Listen,,,,,,,,,,-,cubic,-,-,-,-,so,
+        12:17:16.411663,Control Center.788,,,0,0,0,0,0,,,,,,,,,,,,
+        12:17:16.419582,tcp6 fe80::1%lo0.5000<->*.*,lo0,Listen,,,,,,,,,,-,cubic,-,-,-,-,so,
+        12:17:16.427501,Safari.901,,,0,0,0,0,0,,,,,,,,,,,,
+        12:17:16.435420,tcp4 192.0.2.24:52311<->203.0.113.9:443,en1,Established,1200,3400,0,0,0,12.50 ms,131072,688640,RD,-,cubic,-,-,-,-,ch,
+        12:17:16.443339,Notes, Shared.905,,,0,0,0,0,0,,,,,,,,,,,,
+        12:17:16.451258,tcp6 ::ffff:127.0.0.1.6001<->*.*,lo0,Listen,,,,,,,,,,-,cubic,-,-,-,-,so,
+        12:17:16.459177,tcp6 fe80::1c2b%en0.6002<->*.*,en0,Listen,,,,,,,,,,-,cubic,-,-,-,-,so,
+        12:17:16.467096,tcp4 198.51.100.7:6003<->*:*,lo0,Listen,,,,,,,,,,-,cubic,-,-,-,-,so,
+
         """
-        let listeners = PortSampler.parse(table)
-        let summary = listeners.map { "\($0.port):\($0.process):\($0.pid):\($0.exposed ? "net" : "local")" }.joined(separator: " ")
-        let wanted = "22:launchd:1:net 587:master:377:local 3000:node:674:net 5000:Control Center:788:local 8101:io.tailscale.ipn:2063:net"
+        func summed(_ list: [PortSampler.Reading]) -> String {
+            list.map { "\($0.port):\($0.process):\($0.pid):\($0.exposed ? "net" : "local")" }.joined(separator: " ")
+        }
+        let listeners = PortSampler.parse(table)?.listeners ?? []
+        let summary = summed(listeners)
+        let wanted = "22:launchd:1:net 587:master:377:local 3000:node:674:net 5000:Control Center:788:local 6001:Notes, Shared:905:local 6002:Notes, Shared:905:net 6003:Notes, Shared:905:net 8101:io.tailscale.ipn:2063:net"
         if summary != wanted { failed += 1 }
         print("\(summary == wanted ? "ok  " : "FAIL") listening sockets parsed: \(summary)")
         let grouped = NetworkSampler.group(listeners, into: [])
         let order = grouped.map(\.name).joined(separator: ", ")
-        let wantedOrder = "io.tailscale.ipn, macOS sharing services, node, Control Center, master"
+        let wantedOrder = "io.tailscale.ipn, macOS sharing services, node, Notes, Shared, Control Center, master"
         if order != wantedOrder { failed += 1 }
         print("\(order == wantedOrder ? "ok  " : "FAIL") reachable apps first, then by name: \(order)")
+        // When the tool refuses `-c` or answers with anything but a list, it is asked once more without it, which is the
+        // way of old. A tool that hangs is not asked a second time, and a list so long that the tool may have cut it is
+        // no list.
+        let heading = String(table.prefix { $0 != "\n" }) + "\n"
+        func crowd(_ sockets: Int) -> String {
+            heading + "1,node.674,,,\n1,tcp6 *.3000<->*.*,,Listen,\n" + String(repeating: "1,tcp4 127.0.0.1:52311<->127.0.0.1:3000,lo0,Established,\n", count: sockets - 1)
+        }
+        let answers: [(String, String?, String?, String?, String)] = [
+            ("an unknown option, or any error", "", table, wanted, "gentle plain"),
+            ("its instructions instead of a list", "nettop [-n][-m <route | tcp | udp>]\n-m Set the mode\n", table, wanted, "gentle plain"),
+            ("the state column missing", "time,,interface,bytes_in,\n1,launchd.1,,0,\n1,tcp4 *:22<->*:*,,0,\n", table, wanted, "gentle plain"),
+            ("the state somewhere else", "time,,state,interface,\n1,launchd.1,,,\n1,tcp4 *:22<->*:*,Listen,,\n", table, wanted, "gentle plain"),
+            ("a list without a heading", table.replacingOccurrences(of: heading, with: ""), table, wanted, "gentle plain"),
+            ("nothing it can read either way", "", "", nil, "gentle plain"),
+            ("another layout both ways", ",\n", "time,,state,\n1,launchd.1,,\n1,tcp4 *:22<->*:*,Listen,\n", nil, "gentle plain"),
+            ("an error, and then no answer in time", "", nil, nil, "gentle plain"),
+            ("no answer in time", nil, table, nil, "gentle"),
+            ("no sockets at all", heading, nil, "", "gentle gentle"),
+            ("1,999 sockets", crowd(1999), nil, "3000:node:674:net", "gentle gentle"),
+            ("2,000 sockets", crowd(2000), table, nil, "gentle"),
+        ]
+        for (name, brief, full, expected, asking) in answers {
+            var asked: [String] = []
+            let got = PortSampler(read: { arguments in
+                asked.append(arguments == PortSampler.gentle ? "gentle" : arguments == PortSampler.plain ? "plain" : "?")
+                return arguments == PortSampler.gentle ? brief : full
+            }).sample(every: 5).map(summed)
+            let right = got == expected && asked.joined(separator: " ") == asking
+            if !right { failed += 1 }
+            print("\(right ? "ok  " : "FAIL") nettop gives \(name): \(got ?? "not available"), asked \(asked.joined(separator: " "))")
+        }
+        let runs: [(String, String, [String], String?)] = [
+            ("a tool that prints", "/bin/echo", ["hello"], "hello\n"), ("one that prints and ends with an error", "/bin/sh", ["-c", "echo ,state,; exit 64"], ""),
+            ("one that hangs", "/bin/sleep", ["5"], nil), ("one that is not there", "/usr/bin/no-such-tool", [], nil),
+        ]
+        for (name, tool, arguments, expected) in runs {
+            let right = PortSampler.run(tool, arguments, within: 0.5) == expected
+            if !right { failed += 1 }
+            print("\(right ? "ok  " : "FAIL") \(name)")
+        }
+        // The real tool, asked with `-c`, then with an option it does not know, so that it refuses and is asked the way of
+        // old, then with `-c` again: whatever is in the lists on both sides has to be in the one between, and the other way
+        // round, reachable or not included. Listeners come and go and an answer can be short, so it gets four tries. On a
+        // new macOS this is the check that says whether `-c` still gives the same list, and a refusal is still seen as one.
+        var live = "FAIL the real nettop: the two ways of asking do not agree"
+        for _ in 0..<4 where live.hasPrefix("FAIL") {
+            func ask(_ arguments: [String]) -> String? { PortSampler.run("/usr/bin/nettop", arguments, within: 15) }
+            func gentle() -> Set<String>? { ask(PortSampler.gentle).flatMap(PortSampler.parse).flatMap(PortSampler.whole).map { Set($0.map { summed([$0]) }) } }
+            guard let before = gentle() else { live = "FAIL the real nettop: it does not take -c"; continue }
+            var stopped = false, asked = 0
+            let refused = PortSampler(read: { arguments in
+                asked += 1
+                let answer = ask(arguments == PortSampler.gentle ? PortSampler.plain + ["-Y"] : arguments)
+                stopped = stopped || answer == nil
+                return answer
+            }).sample(every: 5)
+            if stopped { live = "skip the real nettop: too slow without -c to compare"; break }
+            guard let refused, asked == 2 else { live = "FAIL the real nettop: a refusal is not followed by the way of old"; continue }
+            guard let after = gentle() else { continue }
+            let full = Set(refused.map { summed([$0]) })
+            if before.intersection(after).isSubset(of: full), full.isSubset(of: before.union(after)) { live = "ok   the real nettop: \(full.count) listeners, the same with -c and, once that is refused, without" }
+        }
+        if live.hasPrefix("FAIL") { failed += 1 }
+        print(live)
+        // Now and then the tool leaves out every socket of a process and does not say so. That must not show, not even
+        // in the first list, and a listener that has really closed must go at once.
+        let short = table.split(separator: "\n").filter { !$0.contains("*.3000<->") }.joined(separator: "\n")
+        for (name, given, expected) in [
+            ("a first answer that is short", [short, table], [true]),
+            ("a second answer that is short", [table, short], [true]),
+            ("a later one that is short", [table, table, table, short, table, table], [true, true, true, true]),
+            ("a port that closes", [table, table, short, short, short], [true, false, false]),
+        ] {
+            var left = given[...], time = 0.0
+            let sampler = PortSampler(read: { _ in left.popFirst() }, clock: { Date(timeIntervalSinceReferenceDate: time) })
+            let got = expected.map { _ in
+                time += 5
+                return sampler.sample(every: 5)?.contains { $0.port == 3000 } == true
+            }
+            let right = got == expected && left.isEmpty
+            if !right { failed += 1 }
+            print("\(right ? "ok  " : "FAIL") \(name): listed \(got), \(left.count) answers unused")
+        }
+        // A tool that stops answering for a while, taking three seconds to fail each time, asked on every pass as
+        // the page does. It is tried after 5, 13 and 21 seconds, then once a minute; the old list is dropped when it
+        // is half a minute old, the page says so from the third failure, and the list comes back by itself.
+        var now = 0.0, tried: [Int] = [], unlisted: Int?, unavailable: Int?, back: Int?
+        let faulty = PortSampler(read: { _ in
+            tried.append(Int(now))
+            guard (5..<100).contains(now) else { return table }
+            now += 3
+            return nil
+        }, clock: { Date(timeIntervalSinceReferenceDate: now) })
+        while now < 160 {
+            let asked = Int(now), listed = faulty.sample(every: 5) != nil
+            if !listed, unlisted == nil { unlisted = asked }
+            if !faulty.available, unavailable == nil { unavailable = asked }
+            if listed, unlisted != nil, back == nil { back = asked }
+            now += 1
+        }
+        let course = "tried at \(tried.prefix(8).map(String.init).joined(separator: " ")), unavailable at \(unavailable ?? -1), no list at \(unlisted ?? -1), back at \(back ?? -1)"
+        let wantedCourse = "tried at 0 0 5 13 21 84 147 147, unavailable at 21, no list at 30, back at 147"
+        if course != wantedCourse { failed += 1 }
+        print("\(course == wantedCourse ? "ok  " : "FAIL") a tool that stops answering: \(course)")
         let states = [("Firewall is disabled. (State = 0)", false), ("Firewall is enabled. (State = 1)", true), ("Firewall is set to block all non-essential incoming connections. (State = 2)", true)]
         for (text, expected) in states {
             let got = PortSampler.parseFirewall(text)
             if got != expected { failed += 1 }
             print("\(got == expected ? "ok  " : "FAIL") firewall \(expected ? "on" : "off") read from its own words")
         }
-        print(failed == 0 ? "all \(cases.count + pages.count + 2 + states.count) cases pass" : "\(failed) FAILED")
+        print(failed == 0 ? "all \(cases.count + pages.count + 8 + answers.count + runs.count + states.count) cases pass" : "\(failed) FAILED")
     }
 
     /// `Dotmeter --watch-test [class] [seconds]`: prints a line each time the hardware registry reports something of

@@ -19,8 +19,9 @@ final class MeterReader {
     /// Questions that arrive together are answered from the same reading.
     private static let together = 0.3
     /// Traffic by app is a difference of its own, between two runs of a helper at least nine tenths of a second
-    /// apart and no more than a few seconds.
-    private static let networkWindow = 0.95
+    /// apart and no more than a few seconds. Longer than that, because listing the ports used to add a third of a
+    /// second or so to it, and traffic that comes in bursts is measured the steadier for it.
+    private static let networkWindow = 1.3
     private static let networkStale = 10.0
 
     /// Made when the first reading is asked for: opening every sensor takes a fifth of a second, and the words
