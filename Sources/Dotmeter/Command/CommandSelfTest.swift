@@ -117,8 +117,49 @@ extension DebugTools {
         let sizes = apps["apps"]?.items.compactMap { number($0, "memory_bytes") } ?? []
         check("apps: the top three by memory, largest first", sizes.count == min(3, snapshot.apps.count) && sizes == sizes.sorted(by: >) && !sizes.isEmpty, sizes)
         check("apps: every app has its figures", apps["apps"]?.items.allSatisfy { Set(["name", "cpu_cores", "memory_bytes", "watts", "gpu", "processes"]).isSubset(of: $0.keys) } == true)
-        let thermals = Report.thermals(snapshot)
+        let thermals = Report.thermals(MeterReader.Heat(time: snapshot.timestamp, thermal: snapshot.thermal))
         check("thermals: sensors by group, not one by one", (thermals["sensors"]?.items.count ?? 99) <= 16 && thermals["fans"]?.items.count == snapshot.thermal.fans.count, thermals["sensors"]?.items.count as Any)
+
+        var throttled = snapshot.thermal
+        throttled.state = .serious
+        throttled.cpuSpeedLimit = 60
+        let slowed = MeterReader.Heat(time: snapshot.timestamp, thermal: throttled)
+        let slowedText = ReportText.thermals(slowed.thermal)
+        check("thermals of a Mac that is being slowed down say so, both ways", Report.thermals(slowed).compact.contains("\"state\":\"serious\",\"throttled\":true,\"speed_limit\":0.6") && slowedText.contains("60%") && slowedText.contains("throttling to cool down"), Report.thermals(slowed).compact.prefix(120))
+
+        // MARK: The order things are asked in
+
+        let heat = MeterReader().readHeat()
+        check("thermals alone: the sensors and fans a full reading has", Set(heat.thermal.sensors.map(\.group)) == Set(snapshot.thermal.sensors.map(\.group)) && heat.thermal.fans.map(\.index) == snapshot.thermal.fans.map(\.index), heat.thermal.sensors.count)
+
+        // The server keeps one reader for every question, so what one leaves behind must not spoil the next. Every
+        // pair of the three kinds of question, one straight after the other and a moment later: a full reading is
+        // the one before, if that was a moment ago, or a new one a full wait after it, and never one of nothing.
+        for pause in [0, 400] {
+            let asked = MeterReader()
+            var before: Snapshot?
+            var wrong: [String] = []
+            var steps = ""
+            for step in "TTPPNNTNPTP" {
+                if pause > 0, !steps.isEmpty { try? await Task.sleep(for: .milliseconds(pause)) }
+                steps.append(step)
+                let started = Date()
+                if step == "T" {
+                    let heat = asked.readHeat()
+                    if heat.time < started.addingTimeInterval(-0.35) || heat.thermal.sensors.isEmpty != snapshot.thermal.sensors.isEmpty { wrong.append("\(steps): heat from \(started.timeIntervalSince(heat.time)) s ago") }
+                    continue
+                }
+                let s = asked.read(network: step == "N")
+                // The marks inside two readings are a full wait apart, give or take what a busy Mac adds to one.
+                let apart = before.map { s.timestamp.timeIntervalSince($0.timestamp) } ?? Date().timeIntervalSince(started)
+                let shared = before != nil && apart == 0 && s.timestamp > started.addingTimeInterval(-0.35)
+                if !shared, apart < MeterReader.window - 0.2 { wrong.append("\(steps): \(apart) s after the one before") }
+                if s.cpu.total <= 0 || !s.cpu.perCore.contains(where: { $0 > 0 }) || !s.apps.contains(where: { $0.cpu > 0 }) { wrong.append("\(steps): nothing running") }
+                if step == "N", s.network.appsAvailable, !s.network.appsMeasured { wrong.append("\(steps): no traffic by app") }
+                before = s
+            }
+            check("thermals, status and network in every order, \(pause) ms apart: each over its full time", wrong.isEmpty, wrong)
+        }
 
         // MARK: Addresses
 

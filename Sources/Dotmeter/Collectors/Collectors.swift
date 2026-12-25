@@ -27,7 +27,7 @@ final class Collectors {
     private let cpu = CPUSampler()
     private let memory = MemorySampler()
     private let processes = ProcessSampler()
-    private let thermal = ThermalSampler()
+    private let thermal: ThermalSampler
     private let gpu = GPUSampler()
     private let disk = DiskSampler()
     private let network = NetworkSampler()
@@ -35,6 +35,10 @@ final class Collectors {
     private let usb = USBSampler()
     private let health = HealthSampler()
     private var last: Snapshot?
+
+    init(thermal: ThermalSampler = ThermalSampler()) {
+        self.thermal = thermal
+    }
 
     /// Debug: the power channels as last read.
     var powerChannels: [(name: String, watts: Double)] { power.channelWatts }

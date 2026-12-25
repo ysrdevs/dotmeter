@@ -26,12 +26,20 @@ final class MeterReader {
 
     /// Made when the first reading is asked for: opening every sensor takes a fifth of a second, and the words
     /// that read no sensor (storage, usb, timeline) should not wait for it.
-    private lazy var collectors: Collectors = timed("collectors opened") { Collectors() }
+    private lazy var collectors: Collectors = timed("collectors opened") { Collectors(thermal: sensors) }
+    /// Apart from the rest, because heat can be asked for without them. The collectors read the same one.
+    private lazy var sensors: ThermalSampler = timed("sensors opened") { ThermalSampler() }
     private var last: Snapshot?
     /// When the last reading was started, which is about when its first counters were read.
     private var lastAt: UInt64 = 0
     private var lastHadNetwork = false
     private var lastNetworkAt: UInt64 = 0
+
+    /// Temperatures, fans and throttling, and when they were read.
+    struct Heat {
+        var time: Date
+        var thermal: ThermalStats
+    }
 
     private static func now() -> UInt64 { DispatchTime.now().uptimeNanoseconds }
     private static func seconds(_ value: Double) -> UInt64 { UInt64(value * 1e9) }
@@ -92,6 +100,17 @@ final class MeterReader {
         lastHadNetwork = network
         if network { lastNetworkAt = started }
         return snapshot
+    }
+
+    /// The sensors on their own. Nothing in them is a difference between two readings, so there is nothing to wait
+    /// for. It is no reading to compare a later one against either: `last` and its clocks are left alone.
+    func readHeat() -> Heat {
+        if let last, Double(Self.now() &- lastAt) / 1e9 < Self.together { return Heat(time: last.timestamp, thermal: last.thermal) }
+        let sensors = sensors
+        // Two samples, as a full reading after a pause takes: most sensors are only read again on every tenth, so
+        // the server's are never older this way than they would be there.
+        _ = sensors.sample()
+        return timed("sensors") { Heat(time: Date(), thermal: sensors.sample()) }
     }
 
     /// Debug: DOTMETER_LOG_COMMAND=1 says on standard error how long each part of a reading took.
@@ -381,10 +400,10 @@ enum Report {
         }
     }
 
-    static func thermals(_ s: Snapshot) -> JSON {
-        let t = s.thermal
+    static func thermals(_ heat: MeterReader.Heat) -> JSON {
+        let t = heat.thermal
         return .record([
-            "time": JSON.time(s.timestamp),
+            "time": JSON.time(heat.time),
             "state": .string(t.state.rawValue),
             "throttled": .bool(t.isThrottled),
             "speed_limit": JSON.fraction(t.cpuSpeedLimit.map { Double($0) / 100 }),
