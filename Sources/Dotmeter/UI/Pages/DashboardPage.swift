@@ -123,7 +123,7 @@ struct ClaudePage: View {
                         PXDivider()
                         PXStatRow(label: "Network", value: s.network.primaryInterface.map { "\($0.title), \(Format.rate(s.network.total))" } ?? "Offline", detail: "link type and rates, never addresses or names")
                         PXDivider()
-                        PXStatRow(label: "Storage", value: storage.claudeSummary == nil ? "Not scanned" : "9 categories", detail: storage.claudeSummary == nil ? "scan the disk to ask storage questions" : "sizes and the largest items in each")
+                        PXStatRow(label: "Storage", value: storage.hasClaudeSummary ? "9 categories" : "Not scanned", detail: storage.hasClaudeSummary ? "sizes and the largest items in each" : "scan the disk to ask storage questions")
                         PXDivider()
                         PXStatRow(label: "Recent trend", value: "\(monitor.history.count) samples", detail: "average and peak CPU, average temperature")
                     }

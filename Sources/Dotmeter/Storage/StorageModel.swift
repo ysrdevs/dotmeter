@@ -14,7 +14,9 @@ final class StorageModel {
     private(set) var phase: Phase = .unscanned
     private(set) var bytes: [String: Double] = [:]
     private(set) var details: [String: String] = [:]
-    private(set) var volume = StorageVolume(capacity: 0, free: 0, purgeable: 0, name: "", format: "")
+    private(set) var volume = StorageVolume(capacity: 0, free: 0, name: "") {
+        didSet { askedDetails = nil }
+    }
     private(set) var scannedAt: Date?
     /// Storage shared between files (clones, hard links) that was counted once rather than per file.
     private(set) var sharedSkipped = 0.0
@@ -22,6 +24,19 @@ final class StorageModel {
     private(set) var fitFactor = 1.0
     /// How much of System data was found in Library folders.
     private(set) var libraryBytes = 0.0
+
+    /// The disk's format, and what macOS could reclaim on top of what is free. macOS takes about twenty milliseconds
+    /// to say, against a fifth of one for `volume`, so it is asked when something shows or tells these, once for
+    /// each new `volume`, and not while nothing does.
+    var volumeDetails: VolumeDetails {
+        // Read first, so a view that shows these is redrawn, and they are asked again, when the volume is new.
+        _ = volume
+        if let askedDetails { return askedDetails }
+        let now = backend.volumeDetails()
+        askedDetails = now
+        return now
+    }
+    @ObservationIgnored private var askedDetails: VolumeDetails?
 
     var capacity: Double { volume.capacity }
     private var available: Double { volume.free }
@@ -155,7 +170,7 @@ final class StorageModel {
         guard !backend.isDemo, phase == .ready || phase == .unscanned else { return }
         // A hundredth of a gigabyte: under any figure shown, so the disk's own flutter redraws nothing.
         // The reading handed in and the volume's own figure can sit a little apart for good, so the volume is
-        // asked again only when the reading itself has moved: asking takes a couple of milliseconds.
+        // asked again only when the reading itself has moved. What is slow to ask is left to `volumeDetails`.
         let step = 1e7
         if abs(Double(free) - followed) >= step {
             followed = Double(free)
@@ -333,10 +348,13 @@ final class StorageModel {
         }
     }
 
+    /// Whether there is a scan to tell Claude about, without putting the summary together.
+    var hasClaudeSummary: Bool { phase != .unscanned && phase != .scanning }
+
     /// What Claude is told about the disk, so questions like "what can I delete?" have something to stand on.
     var claudeSummary: String? {
-        guard phase != .unscanned, phase != .scanning else { return nil }
-        var lines = ["Disk: \(Self.gb(usedBytes)) used of \(Self.gb(capacity)), \(Self.gb(volume.free)) free now, \(Self.gb(volume.purgeable)) more reclaimable by macOS."]
+        guard hasClaudeSummary else { return nil }
+        var lines = ["Disk: \(Self.gb(usedBytes)) used of \(Self.gb(capacity)), \(Self.gb(volume.free)) free now, \(Self.gb(volumeDetails.reclaimable)) more reclaimable by macOS."]
         for info in StorageCategoryInfo.all {
             let total = bytes[info.id] ?? 0
             guard total > 5e7 else { continue }

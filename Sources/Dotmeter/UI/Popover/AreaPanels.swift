@@ -112,7 +112,7 @@ struct AreaPanelView: View {
             return "\(Format.bytes(s.memory.total)) installed · \(s.memory.pressure.title.lowercased()) pressure"
         case .storage:
             let name = storage.volume.name.isEmpty ? "Startup disk" : storage.volume.name
-            return storage.volume.format.isEmpty ? name : "\(name) · \(storage.volume.format)"
+            return storage.volumeDetails.format.isEmpty ? name : "\(name) · \(storage.volumeDetails.format)"
         case .thermal:
             return "\(s.thermal.sensors.count) sensors · \(s.thermal.fans.count) \(s.thermal.fans.count == 1 ? "fan" : "fans") · \(s.thermal.state.title.lowercased())"
         case .network:
@@ -387,7 +387,7 @@ struct AreaPanelView: View {
         rows {
             PXStatRow(label: "Capacity", value: StorageModel.gb(volume.capacity))
             PXStatRow(label: "Free now", value: StorageModel.gb(volume.free))
-            PXStatRow(label: "Reclaimable by macOS", value: StorageModel.gb(volume.purgeable), detail: "snapshots, caches")
+            PXStatRow(label: "Reclaimable by macOS", value: StorageModel.gb(storage.volumeDetails.reclaimable), detail: "snapshots, caches")
             PXStatRow(label: "Reading and writing", value: "\(Format.rate(s.disk.readBytesPerSecond)) · \(Format.rate(s.disk.writeBytesPerSecond))", detail: "right now")
             PXStatRow(label: "Requests", value: Detail.requests(s.disk), detail: Detail.requestTime(s.disk))
             PXStatRow(label: "Since startup", value: "\(Format.data(s.disk.bytesRead)) read · \(Format.data(s.disk.bytesWritten)) written", detail: Detail.diskErrors(s.disk))
