@@ -173,6 +173,7 @@ enum Command {
     struct Gathered {
         let reading: Reading
         var snapshot: Snapshot?
+        var heat: MeterReader.Heat?
         var volume: VolumeSpace?
         var usb: USBStats?
         var week: RecordedWeek?
@@ -192,7 +193,9 @@ enum Command {
                 self.volume = volume
             case .network:
                 snapshot = reader.read(network: true)
-            case .processor, .graphics, .memory, .thermals, .power, .apps:
+            case .thermals:
+                heat = reader.readHeat()
+            case .processor, .graphics, .memory, .power, .apps:
                 snapshot = reader.read()
             case .storage:
                 volume = VolumeSpace.read()
@@ -209,7 +212,7 @@ enum Command {
             case .processor: return snapshot.map(Report.processor) ?? .null
             case .graphics: return snapshot.map(Report.graphics) ?? .null
             case .memory: return snapshot.map(Report.memory) ?? .null
-            case .thermals: return snapshot.map(Report.thermals) ?? .null
+            case .thermals: return heat.map(Report.thermals) ?? .null
             case .network: return snapshot.map { Report.network($0, addresses: options.addresses) } ?? .null
             case .power: return snapshot.map(Report.power) ?? .null
             case .apps: return snapshot.map { Report.apps($0, by: options.by, top: options.top) } ?? .null
@@ -225,7 +228,7 @@ enum Command {
             case .processor: return snapshot.map(ReportText.processor) ?? ""
             case .graphics: return snapshot.map(ReportText.graphics) ?? ""
             case .memory: return snapshot.map(ReportText.memory) ?? ""
-            case .thermals: return snapshot.map(ReportText.thermals) ?? ""
+            case .thermals: return heat.map { ReportText.thermals($0.thermal) } ?? ""
             case .network: return snapshot.map { ReportText.network($0, addresses: options.addresses) } ?? ""
             case .power: return snapshot.map(ReportText.power) ?? ""
             case .apps: return snapshot.map { ReportText.apps($0, by: options.by, top: options.top) } ?? ""

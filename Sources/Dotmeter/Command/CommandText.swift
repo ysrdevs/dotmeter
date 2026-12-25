@@ -147,8 +147,7 @@ enum ReportText {
         return facts(rows) + apps("Largest apps", Report.top(s, by: .memory, Report.few).map { [Format.bytes($0.memory), $0.name, processes($0.processCount)] })
     }
 
-    static func thermals(_ s: Snapshot) -> String {
-        let t = s.thermal
+    static func thermals(_ t: ThermalStats) -> String {
         var rows: [(String, String, String?)] = []
         if let hottest = t.hottest { rows.append(("Hottest", Format.temperature(hottest.celsius), hottest.group == "GPU" ? "a graphics sensor" : "a processor core")) }
         if let cpu = t.cpuTemperature { rows.append(("Processor", Format.temperature(cpu), nil)) }

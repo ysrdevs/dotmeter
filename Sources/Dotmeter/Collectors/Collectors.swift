@@ -27,7 +27,8 @@ final class Collectors {
     private let cpu = CPUSampler()
     private let memory = MemorySampler()
     private let processes = ProcessSampler()
-    private let thermal = ThermalSampler()
+    /// Nil only while the command puts off opening the sensors; see `MeterReader`.
+    var thermal: ThermalSampler?
     private let gpu = GPUSampler()
     private let disk = DiskSampler()
     private let network = NetworkSampler()
@@ -36,8 +37,17 @@ final class Collectors {
     private let health = HealthSampler()
     private var last: Snapshot?
 
+    init(thermal: ThermalSampler? = ThermalSampler()) {
+        self.thermal = thermal
+    }
+
     /// Debug: the power channels as last read.
     var powerChannels: [(name: String, watts: Double)] { power.channelWatts }
+    /// Debug: the seconds between the two readings the last traffic by app was worked out from.
+    var trafficGap: Double { network.trafficGap }
+
+    /// Reads the listening apps and the firewall ahead of the pass that wants them, which then finds them read.
+    func readPortsAhead() { network.readPortsAhead() }
 
     func collect(_ options: CollectOptions = CollectOptions()) -> Snapshot {
         if options.light, var snapshot = last {
@@ -48,7 +58,7 @@ final class Collectors {
             snapshot.memory = memory.sample()
             snapshot.network = network.sample(detail: false)
             snapshot.power = power.sample(light: true)
-            if options.thermal { snapshot.thermal = thermal.sampleLight() }
+            if options.thermal, let thermal { snapshot.thermal = thermal.sampleLight() }
             if options.graphics, let stats = gpu.sample().stats { snapshot.gpu = stats }
             if options.usb { snapshot.usb = usb.sample() }
             snapshot.system.uptime = ProcessInfo.processInfo.systemUptime
@@ -62,7 +72,7 @@ final class Collectors {
             timestamp: Date(),
             cpu: cpu.sample(),
             memory: memoryStats,
-            thermal: thermal.sample(),
+            thermal: thermal?.sample() ?? .none,
             gpu: graphics.stats,
             disk: disk.sample(),
             network: network.sample(detail: true, apps: options.networkApps, latency: options.networkLatency, ports: options.networkPorts, groups: apps),
