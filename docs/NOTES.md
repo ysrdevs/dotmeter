@@ -380,6 +380,21 @@ Side by side with the build before these four, on the same Mac at the same time 
 
 The bars' twinkling cells are a tiny picture replaced ten times a second, and Core Animation used to re-render each one into its own memory before showing it, which cost more than working the cells out. The pixel order makes no difference to that, and neither does an untagged colour space. The colour space the picture is tagged with does: see the next section.
 
+### Launch
+
+A launch used to hold the main thread for about 300 ms before anything could appear: listing the SMC's keys and the power channels, reading the timeline file, asking the disk for its figures and asking macOS about the uninstall helper, one after the other. All but the last now start on other threads (`Early`) while macOS sets the app up on the main one, and are waited for where they are first needed, by which time they are nearly always done. The helper is not asked about at launch at all: Settings asks when it opens, and an uninstall asks before it starts.
+
+| With a full week and five years of the energy ledger | Before | After |
+| --- | --- | --- |
+| Main thread held up by the app's own models | 309 ms | 4 ms |
+| Menu bar items made | 483 ms | 178 ms |
+| Window on screen | 618 ms | 341 ms |
+| First reading | 964 ms | 565 ms |
+
+(Medians of nine launches each, turn about, from the start of the process; the window from the outside. `DOTMETER_LOG_LAUNCH=1` prints the steps.)
+
+A timeline store is only ever made from a file that has been read, never empty with the file filled in later: a quit or a `kill` in between would save the empty one over years of history. The storage model waits for the disk in the same way, so no page shows a zero first. A disk that is slow to answer therefore still holds up the window, but no longer the menu bar items. The first thermal reading takes over the values the key scan has just read, if they are under a second old, instead of reading 587 sensors twice.
+
 ### A second round
 
 Measured with the old and the new build running side by side in the same state, because readings of one build taken an hour apart differ by more than these changes do:
@@ -465,6 +480,7 @@ $BIN --self-test models          # decoding of each runner's recorded answers, p
 $BIN --self-test command         # the command's words and JSON shapes, the AI server fed lines in-process, no address in any output
 $BIN --self-test watch           # crash report headers from fixtures, coalescing, the microphone rules on a fake source, one live read
 $BIN --self-test health          # the SMART decoder on a made-up log, accessories from made-up entries, the low-battery event, one live read
+$BIN --self-test launch          # what is read on other threads at launch is all there when first used, and a save at that moment loses nothing
 $BIN status                      # the command itself: any of status, cpu, graphics, memory, thermals, network, power, storage, apps, usb, timeline
 $BIN --bench-draw                # wall and CPU time per bar redraw, per pixel format
 $BIN --scan-test /Applications   # time the disk walker on one folder
@@ -512,6 +528,7 @@ $BIN --render-card out.png scan  # the storage card alone at 2x: rest | scan | c
 | `DOTMETER_LOG_ITEMS=1\|2`, `DOTMETER_DEBUG_TOGGLE=cpu,network` | Print where each item sits and where its panel opened (2: once a second); add or remove items at run time and print the result. |
 | `DOTMETER_WINDOW_SIZE=1458x1380` | Open the window at that content size and leave the saved frame alone. |
 | `DOTMETER_LOG_COST=1` | Print how long each pass took to collect and to publish, and whether it was a light or a full one. |
+| `DOTMETER_LOG_LAUNCH=1` | Print how far a launch had come at each step, in milliseconds since the process started, and how long the main thread was held up making the models or waiting for something slow. |
 | `DOTMETER_CAPTURE_WINDOW=path`, `DOTMETER_CAPTURE_PANEL=path` | Write a PNG of it after `DOTMETER_CAPTURE_DELAY` seconds. |
 | `DOTMETER_CAPTURE_SEQ=dir`, `DOTMETER_SCRIPT=scan\|clear\|item` | Run a scripted scan, clear, or single-item removal (`DOTMETER_DEBUG_ITEM=<name>`, demo data only) and write frames every `DOTMETER_SEQ_INTERVAL` ms. |
 | `DOTMETER_PIN_PANEL=1`, `DOTMETER_FORCE_ACTIVE=1` | Keep the panel open and the window animating regardless of clicks or occlusion. |

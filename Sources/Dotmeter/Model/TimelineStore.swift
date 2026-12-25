@@ -194,9 +194,9 @@ final class TimelineStore {
     @ObservationIgnored private(set) var crashReports: [String: Date] = [:]
 
     /// Debug: DOTMETER_TIMELINE_DEMO=1 fills in a made-up week and never writes it down.
-    static let demo = ProcessInfo.processInfo.environment["DOTMETER_TIMELINE_DEMO"] == "1"
+    nonisolated static let demo = ProcessInfo.processInfo.environment["DOTMETER_TIMELINE_DEMO"] == "1"
 
-    private struct File: Codable {
+    struct File: Codable {
         var recordingSince: Date
         var minutes: [TimelineMinute]
         var events: [TimelineEvent]
@@ -205,6 +205,12 @@ final class TimelineStore {
         var days: [EnergyDay]?
         /// Absent in files written before 2.2.
         var crashReports: [String: Date]?
+    }
+
+    /// The file as it was found, and where it is kept.
+    struct Saved {
+        var url: URL?
+        var file: File?
     }
 
     private static let dayFormat: DateFormatter = {
@@ -233,7 +239,24 @@ final class TimelineStore {
         return days
     }
 
-    init() {
+    /// Reads the file. A full one takes tens of milliseconds, so the app has it read off the main thread.
+    nonisolated static func read() -> Saved {
+        guard !demo else { return Saved() }
+        let url: URL?
+        // Debug: DOTMETER_TIMELINE_PATH keeps test runs out of the real history.
+        if let override = ProcessInfo.processInfo.environment["DOTMETER_TIMELINE_PATH"] {
+            url = URL(fileURLWithPath: override)
+        } else if let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+            url = support.appendingPathComponent(App.supportFolder, isDirectory: true).appendingPathComponent("timeline.json")
+        } else {
+            url = nil
+        }
+        return Saved(url: url, file: url.flatMap { try? Data(contentsOf: $0) }.flatMap { try? JSONDecoder().decode(File.self, from: $0) })
+    }
+
+    /// A store is only ever made from a file that has been read. One that started empty and was filled in later
+    /// could be saved in between, over a week of history and years of the energy ledger.
+    init(_ saved: Saved = TimelineStore.read()) {
         if Self.demo {
             url = nil
             let made = TimelineDemo.make()
@@ -244,15 +267,8 @@ final class TimelineStore {
             energyDays = TimelineDemo.ledger(endingWith: Self.ledger(from: made.minutes))
             return
         }
-        // Debug: DOTMETER_TIMELINE_PATH keeps test runs out of the real history.
-        if let override = ProcessInfo.processInfo.environment["DOTMETER_TIMELINE_PATH"] {
-            url = URL(fileURLWithPath: override)
-        } else if let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
-            url = support.appendingPathComponent(App.supportFolder, isDirectory: true).appendingPathComponent("timeline.json")
-        } else {
-            url = nil
-        }
-        if let url, let data = try? Data(contentsOf: url), let file = try? JSONDecoder().decode(File.self, from: data) {
+        url = saved.url
+        if let file = saved.file {
             let cutoff = Int(Date().timeIntervalSince1970 / 60) - Self.keepMinutes
             minutes = file.minutes.filter { $0.t >= cutoff }
             // Whatever was still going on when the app last quit ended then, as far as anyone can say.

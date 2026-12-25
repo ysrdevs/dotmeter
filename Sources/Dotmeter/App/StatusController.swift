@@ -31,7 +31,7 @@ final class StatusController: NSObject, NSWindowDelegate {
     private let models: AppModels
     private let monitor: SystemMonitor
     private let analysis: AnalysisSession
-    private let storage: StorageModel
+    private var storage: StorageModel { models.storage }
 
     private var panel: FloatingPanel?
     /// The area whose content the panel holds, and the item it hangs from.
@@ -60,7 +60,6 @@ final class StatusController: NSObject, NSWindowDelegate {
         self.models = models
         monitor = models.monitor
         analysis = models.analysis
-        storage = models.storage
         super.init()
         Self.shared = self
 
@@ -841,7 +840,7 @@ final class StatusController: NSObject, NSWindowDelegate {
             await WeekCardController.shared.debugRun(env, models: models)
             // DOTMETER_DEBUG_LOOP=scan: demo data only, scan again and again so the scan animation can be measured.
             if env["DOTMETER_DEBUG_LOOP"] == "scan", storage.isDemo {
-                Task { @MainActor [storage] in
+                Task { @MainActor [storage = self.storage] in
                     while true {
                         if storage.phase == .ready || storage.phase == .unscanned { storage.scan() }
                         try? await Task.sleep(for: .milliseconds(250))

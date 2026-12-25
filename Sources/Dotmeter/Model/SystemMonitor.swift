@@ -117,10 +117,9 @@ final class SystemMonitor {
         }
     }
 
-    @ObservationIgnored private let collectors = Collectors()
-
-    /// Debug access for `--dump`-style tools.
-    var debugCollectors: Collectors { collectors }
+    /// Opening them lists every SMC key and every power channel, about 220 ms, so it starts with the app on another
+    /// thread and the first pass waits for it. Only a pass touches them, and there is one at a time.
+    @ObservationIgnored private let collectors = Early { Collectors() }
     @ObservationIgnored private var loopTask: Task<Void, Never>?
     @ObservationIgnored private var observers: [(Snapshot) -> Void] = []
     @ObservationIgnored private var refreshing = false
@@ -182,9 +181,10 @@ final class SystemMonitor {
         }
         if full { lastFull = Date() }
         let started = DispatchTime.now().uptimeNanoseconds
-        let snap = await Task.detached(priority: .utility) { collectors.collect(options) }.value
+        let snap = await Task.detached(priority: .utility) { collectors.get().collect(options) }.value
         let collected = DispatchTime.now().uptimeNanoseconds
         latest = snap
+        LaunchLog.reached("first reading")
         if Self.logSelf, let me = snap.processes.first(where: { $0.pid == ProcessInfo.processInfo.processIdentifier }) {
             print(String(format: "SELF t=%.1fs cpu=%@ panel=%@ %@", Date().timeIntervalSince(launchDate), Format.cpu(me.cpu), panelVisible ? "open" : "closed", full ? "full" : "light"))
             fflush(stdout)

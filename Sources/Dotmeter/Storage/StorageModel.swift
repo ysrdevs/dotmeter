@@ -58,9 +58,14 @@ final class StorageModel {
 
     private static let cacheKey = "storageScan.v2"
 
-    init(backend: StorageBackend? = nil, remembers: Bool = true) {
-        let demo = ProcessInfo.processInfo.environment["DOTMETER_STORAGE_DEMO"] == "1"
-        self.backend = backend ?? (demo ? DemoStorageBackend() : DiskStorageBackend())
+    /// The startup disk, or the made-up one.
+    nonisolated static func standardBackend() -> StorageBackend {
+        ProcessInfo.processInfo.environment["DOTMETER_STORAGE_DEMO"] == "1" ? DemoStorageBackend() : DiskStorageBackend()
+    }
+
+    /// `volume` is what the backend says of the disk, where that has been asked already.
+    init(backend: StorageBackend? = nil, volume known: StorageVolume? = nil, remembers: Bool = true) {
+        self.backend = backend ?? Self.standardBackend()
         self.remembers = remembers
         var resolved: [String: String] = [:]
         for info in StorageCategoryInfo.all {
@@ -68,7 +73,7 @@ final class StorageModel {
         }
         symbols = resolved
 
-        volume = self.backend.volume()
+        volume = known ?? self.backend.volume()
 
         if self.backend.isDemo {
             bytes = DemoStorageBackend.final
