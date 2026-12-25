@@ -158,6 +158,25 @@ enum DebugTools {
             if got != expected { failed += 1 }
             print("\(got == expected ? "ok  " : "FAIL") listening sockets from \(name): \(got.map(String.init) ?? "not read")")
         }
+        // Now and then the tool leaves out every socket of a process and does not say so. That must not show, not even
+        // in the first list, and a listener that has really closed must go at once.
+        let short = table.replacingOccurrences(of: "tcp6 *.3000<->*.*,Listen,\n", with: "")
+        for (name, answers, expected) in [
+            ("a first answer that is short", [short, table], [true]),
+            ("a second answer that is short", [table, short], [true]),
+            ("a later one that is short", [table, table, table, short, table, table], [true, true, true, true]),
+            ("a port that closes", [table, table, short, short, short], [true, false, false]),
+        ] {
+            var left = answers[...], time = 0.0
+            let sampler = PortSampler(read: { left.popFirst() }, clock: { Date(timeIntervalSinceReferenceDate: time) })
+            let got = expected.map { _ in
+                time += 5
+                return sampler.sample(every: 5)?.contains { $0.port == 3000 } == true
+            }
+            let right = got == expected && left.isEmpty
+            if !right { failed += 1 }
+            print("\(right ? "ok  " : "FAIL") \(name): listed \(got), \(left.count) answers unused")
+        }
         // A tool that stops answering for a while, taking three seconds to fail each time, asked on every pass as
         // the page does. It is tried after 5, 13 and 21 seconds, then once a minute; the old list is dropped when it
         // is half a minute old, the page says so from the third failure, and the list comes back by itself.
@@ -175,8 +194,8 @@ enum DebugTools {
             if listed, unlisted != nil, back == nil { back = asked }
             now += 1
         }
-        let course = "tried at \(tried.prefix(6).map(String.init).joined(separator: " ")), unavailable at \(unavailable ?? -1), no list at \(unlisted ?? -1), back at \(back ?? -1)"
-        let wantedCourse = "tried at 0 5 13 21 84 147, unavailable at 21, no list at 30, back at 147"
+        let course = "tried at \(tried.prefix(8).map(String.init).joined(separator: " ")), unavailable at \(unavailable ?? -1), no list at \(unlisted ?? -1), back at \(back ?? -1)"
+        let wantedCourse = "tried at 0 0 5 13 21 84 147 147, unavailable at 21, no list at 30, back at 147"
         if course != wantedCourse { failed += 1 }
         print("\(course == wantedCourse ? "ok  " : "FAIL") a tool that stops answering: \(course)")
         let states = [("Firewall is disabled. (State = 0)", false), ("Firewall is enabled. (State = 1)", true), ("Firewall is set to block all non-essential incoming connections. (State = 2)", true)]
@@ -185,7 +204,7 @@ enum DebugTools {
             if got != expected { failed += 1 }
             print("\(got == expected ? "ok  " : "FAIL") firewall \(expected ? "on" : "off") read from its own words")
         }
-        print(failed == 0 ? "all \(cases.count + pages.count + 3 + layouts.count + states.count) cases pass" : "\(failed) FAILED")
+        print(failed == 0 ? "all \(cases.count + pages.count + 7 + layouts.count + states.count) cases pass" : "\(failed) FAILED")
     }
 
     /// `Dotmeter --watch-test [class] [seconds]`: prints a line each time the hardware registry reports something of

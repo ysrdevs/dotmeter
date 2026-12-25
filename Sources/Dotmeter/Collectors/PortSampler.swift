@@ -47,7 +47,7 @@ final class PortSampler {
     func sample(every seconds: Double) -> [Reading]? {
         let now = clock()
         if now.timeIntervalSince(sampledAt) >= seconds - 0.2, now >= retryAt {
-            if let found = read().flatMap(Self.parse) {
+            if let found = list(now) {
                 readings = found
                 sampledAt = now
                 failures = 0
@@ -59,6 +59,25 @@ final class PortSampler {
             }
         }
         return now.timeIntervalSince(sampledAt) < 30 ? readings : nil
+    }
+
+    /// The listeners as the tool gives them, read twice when the first answer may be short. With some two thousand
+    /// sockets one to three answers in a hundred leave out every socket of some process, and nothing in it says so. So
+    /// a listener that is gone since the last list has to be gone from two answers running, and a list with none
+    /// before it to hold it against is made of two.
+    private func list(_ now: Date) -> [Reading]? {
+        guard let found = read().flatMap(Self.parse) else { return nil }
+        if now.timeIntervalSince(sampledAt) < 30, Self.merged(found, readings) == found { return found }
+        return read().flatMap(Self.parse).map { Self.merged(found, $0) }
+    }
+
+    /// What either list has. A port one of them has as reachable is reachable.
+    static func merged(_ one: [Reading], _ other: [Reading]) -> [Reading] {
+        var all: [String: Reading] = [:]
+        for reading in one + other {
+            all["\(reading.pid):\(reading.port)", default: reading].exposed = reading.exposed || all["\(reading.pid):\(reading.port)"]?.exposed == true
+        }
+        return all.values.sorted { ($0.port, $0.pid) < ($1.port, $1.pid) }
     }
 
     /// Whether the macOS firewall is on, asked of its own tool at most once a minute. Nil if it would not say.
