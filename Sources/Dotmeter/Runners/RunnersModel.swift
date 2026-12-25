@@ -148,14 +148,14 @@ final class RunnersModel {
 
         let askOllama = ollama, askLMStudio = lmStudio, askLocal = local
         let isFirst = readings == nil
-        // Passes an answer on, having told the page of it when it has nothing to show yet.
-        let heard: @Sendable (RunnerReading) async -> RunnerReading = { [weak self] reading in
-            if isFirst, reading.answered { await self?.came(reading) }
+        // Passes an answer on, and tells the page of it when it has nothing to show yet. The round does not wait for that.
+        let heard: @Sendable (RunnerReading) -> RunnerReading = { [weak self] reading in
+            if isFirst, reading.answered { Task { await self?.came(reading) } }
             return reading
         }
         Task.detached(priority: .utility) { [weak self] in
-            async let first: RunnerReading? = askOllama == nil ? nil : await heard(RunnerReader.ollama(base: askOllama!.base, installed: askOllama!.installed, version: askOllama!.version))
-            async let second: RunnerReading? = askLMStudio == nil ? nil : await heard(RunnerReader.lmStudio(base: askLMStudio!.base, variant: askLMStudio!.variant))
+            async let first: RunnerReading? = askOllama == nil ? nil : heard(await RunnerReader.ollama(base: askOllama!.base, installed: askOllama!.installed, version: askOllama!.version))
+            async let second: RunnerReading? = askLMStudio == nil ? nil : heard(await RunnerReader.lmStudio(base: askLMStudio!.base, variant: askLMStudio!.variant))
             var answers: [RunnerReading] = []
             var details: [URL: RunnerReader.LlamaDetail] = [:]
             var silent: [URL] = []
@@ -163,7 +163,7 @@ final class RunnersModel {
                 for ask in askLocal {
                     group.addTask {
                         let answer = await RunnerReader.local(base: ask.base, mlx: ask.mlx, known: ask.known)
-                        if let answer { _ = await heard(answer.reading) }
+                        if let answer { _ = heard(answer.reading) }
                         return (ask.base, answer)
                     }
                 }
