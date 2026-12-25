@@ -124,9 +124,6 @@ struct ThermalStats: Codable {
     /// Percentage of full speed the system currently allows (100 = no throttling). nil when unknown.
     var cpuSpeedLimit: Int?
 
-    /// Before any sensor has been read.
-    static let none = ThermalStats(state: .nominal, fans: [], sensors: [], hottest: nil, cpuTemperature: nil, gpuTemperature: nil, cpuSpeedLimit: nil)
-
     var averageFanPercent: Double {
         guard !fans.isEmpty else { return 0 }
         return fans.map(\.percent).reduce(0, +) / Double(fans.count)

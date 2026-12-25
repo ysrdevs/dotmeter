@@ -44,15 +44,6 @@ final class NetworkSampler {
     private let portSampler = PortSampler()
     private let latencyProbe = LatencyProbe()
 
-    /// Debug: the seconds between the two readings the last traffic by app was worked out from.
-    var trafficGap: Double { appSampler.gap }
-
-    /// Reads the listeners and the firewall now, for a pass within the next few seconds to find in memory.
-    func readPortsAhead() {
-        guard !Self.demo, portSampler.sample(every: 5) != nil else { return }
-        _ = portSampler.firewallOn()
-    }
-
     /// Debug: DOTMETER_NET_DEMO=1 replaces the readings with a busy, made-up connection, for design review.
     static let demo = ProcessInfo.processInfo.environment["DOTMETER_NET_DEMO"] == "1"
 
@@ -496,8 +487,6 @@ final class NetworkAppSampler {
     private var sampledAt: UInt64 = 0
     private var measured = false
     private var failures = 0
-    /// Debug: the seconds the last rates were worked out over.
-    private(set) var gap = 0.0
 
     var available: Bool { failures < 3 }
 
@@ -529,7 +518,6 @@ final class NetworkAppSampler {
             next[pid] = reading
         }
         measured = comparable && !readings.isEmpty
-        self.gap = gap
         readings = next
         sampledAt = now
         return measured ? readings : nil

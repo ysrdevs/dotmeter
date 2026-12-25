@@ -25,7 +25,7 @@ final class MeterReader {
 
     /// Made when the first reading is asked for: opening every sensor takes a fifth of a second, and the words
     /// that read no sensor (storage, usb, timeline) should not wait for it.
-    private lazy var collectors: Collectors = timed("collectors opened") { Collectors(thermal: nil) }
+    private lazy var collectors: Collectors = timed("collectors opened") { Collectors(thermal: sensors) }
     /// Apart from the rest, because heat can be asked for without them. The collectors read the same one.
     private lazy var sensors: ThermalSampler = timed("sensors opened") { ThermalSampler() }
     private var last: Snapshot?
@@ -33,9 +33,6 @@ final class MeterReader {
     private var lastAt: UInt64 = 0
     private var lastHadNetwork = false
     private var lastNetworkAt: UInt64 = 0
-    /// The last reading of the sensors, whether it was taken with a full reading or on its own.
-    private var lastHeat: Heat?
-    private var lastHeatAt: UInt64 = 0
 
     /// Temperatures, fans and throttling, and when they were read.
     struct Heat {
@@ -44,7 +41,6 @@ final class MeterReader {
     }
 
     private static func now() -> UInt64 { DispatchTime.now().uptimeNanoseconds }
-    private static func since(_ moment: UInt64) -> Double { moment == 0 ? .infinity : Double(now() &- moment) / 1e9 }
     private static func seconds(_ value: Double) -> UInt64 { UInt64(value * 1e9) }
 
     /// `network` adds what only the network area asks for: traffic by app and the apps that are listening, each
@@ -56,45 +52,29 @@ final class MeterReader {
             options.networkApps = 0.5
             options.networkPorts = true
         }
+        func since(_ moment: UInt64) -> Double { moment == 0 ? .infinity : Double(Self.now() &- moment) / 1e9 }
         var meanwhile = meanwhile
         func wait(until deadline: UInt64) {
             meanwhile?()
             meanwhile = nil
             let now = Self.now()
-            guard deadline > now else { return }
-            waited += Double(deadline - now) / 1e9
-            Thread.sleep(forTimeInterval: Double(deadline - now) / 1e9)
+            if deadline > now { Thread.sleep(forTimeInterval: Double(deadline - now) / 1e9) }
         }
 
-        let gap = Self.since(lastAt)
+        let gap = since(lastAt)
         if let last, gap < Self.together, lastHadNetwork || !network {
             meanwhile?()
             return last
         }
         // Opened before any clock is started: the time it takes is no part of the wait between two readings.
         let collectors = collectors
-        // The sensors too, or that work, small as it is, would be in the processor load. The network area shows
-        // no load, so for it they are opened inside the wait.
-        if !network { collectors.thermal = sensors }
         // With nothing recent to compare against, a reading is taken only to be compared against.
-        let traffic = network && !NetworkSampler.demo
-        let primeNetwork = traffic && Self.since(lastNetworkAt) > Self.networkStale
+        let primeNetwork = network && !NetworkSampler.demo && since(lastNetworkAt) > Self.networkStale
         if gap > Self.stale || primeNetwork {
-            // Neither the ports nor the sensors are a difference between two readings. They are read inside the
-            // wait, not before it: listing the ports can take longer than the wait itself. The wait still counts
-            // from the end of the pass, not from the start of the traffic helper, whose first run can be slow to
-            // start: its rate divides by the time between two starts, and would come out too low.
-            var first = options
-            first.networkPorts = false
             let started = Self.now()
-            _ = timed("first reading") { collectors.collect(first) }
+            _ = timed("first reading") { collectors.collect(options) }
             let ended = Self.now()
-            if collectors.thermal == nil {
-                collectors.thermal = sensors
-                _ = timed("sensors") { sensors.sample() }
-            }
-            if network { timed("ports") { collectors.readPortsAhead() } }
-            wait(until: max(started + Self.seconds(Self.window), ended + Self.seconds(traffic ? Self.networkWindow : Self.settle)))
+            wait(until: max(started + Self.seconds(Self.window), ended + Self.seconds(primeNetwork ? Self.networkWindow : Self.settle)))
         } else if gap < Self.window {
             wait(until: lastAt + Self.seconds(Self.window))
         }
@@ -118,32 +98,19 @@ final class MeterReader {
         lastAt = started
         lastHadNetwork = network
         if network { lastNetworkAt = started }
-        lastHeat = Heat(time: snapshot.timestamp, thermal: snapshot.thermal)
-        lastHeatAt = started
-        if Self.logs, network { Command.say(String(format: "traffic by app over %.2f s", collectors.trafficGap)) }
         return snapshot
     }
 
-    /// The sensors on their own. Nothing in them is a difference between two readings, so there is nothing to
-    /// wait for. It is no reading to compare a later one against either: `last` and its clocks are left alone.
+    /// The sensors on their own. Nothing in them is a difference between two readings, so there is nothing to wait
+    /// for. It is no reading to compare a later one against either: `last` and its clocks are left alone.
     func readHeat() -> Heat {
+        if let last, Double(Self.now() &- lastAt) / 1e9 < Self.together { return Heat(time: last.timestamp, thermal: last.thermal) }
         let sensors = sensors
-        let gap = Self.since(lastHeatAt)
-        if let lastHeat, gap < Self.together { return lastHeat }
-        // Only every tenth sample reads every sensor again; the others read the hottest of each kind. After a
-        // pause two are taken, as a full reading does, so the rest are never older here than they would be there.
-        if gap > Self.stale, lastHeat != nil { _ = sensors.sample() }
-        let started = Self.now()
-        let heat = Heat(time: Date(), thermal: timed("sensors") { sensors.sample() })
-        lastHeat = heat
-        lastHeatAt = started
-        return heat
+        // Two samples, as a full reading after a pause takes: most sensors are only read again on every tenth, so
+        // the server's are never older this way than they would be there.
+        _ = sensors.sample()
+        return timed("sensors") { Heat(time: Date(), thermal: sensors.sample()) }
     }
-
-    /// Debug: the seconds between the two readings the last traffic by app was worked out from.
-    var trafficGap: Double { collectors.trafficGap }
-    /// Debug: the seconds spent waiting so far.
-    private(set) var waited = 0.0
 
     /// Debug: DOTMETER_LOG_COMMAND=1 says on standard error how long each part of a reading took.
     private static let logs = ProcessInfo.processInfo.environment["DOTMETER_LOG_COMMAND"] == "1"
