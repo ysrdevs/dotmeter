@@ -234,7 +234,7 @@ While one item is being removed its row shows the work: the dot strip drains fro
 
 Moving something to the Trash does not free space yet; the status line says how much emptying it will free. If macOS refuses (an app owned by another user, for example), the card says why.
 
-Sizes are decimal (as Finder shows them). A full scan of a 2 TB disk takes about three minutes on an M3 Ultra.
+Sizes are decimal (as Finder shows them). A full scan of a 2 TB disk takes about three minutes on an M3 Ultra. (That was with one thread for each category; the scan has been shared out since, see Performance.)
 
 ### Uninstalling an app
 
@@ -428,6 +428,25 @@ Other things that mattered: counting numbers re-lay out text every frame, so the
 
 Measurement traps: nothing redraws while the display is asleep, so CPU readings taken then look far better than reality (`DOTMETER_LOG_FPS=1` prints the real update rate); graphics memory comes and goes, so one `footprint` reading can show 11 MB or 459 MB for the same page and has to be taken every few seconds; and the unsigned binary in `.build/` blocks on a Keychain prompt, so always test the signed bundle in `build/`.
 
+### The storage scan
+
+A Scan used to walk each category on a thread of its own, so it lasted as long as the largest category took, and that thread mostly waited for the drive. Now four walkers share the whole scan (`WalkPool`). Each goes through a folder with `fts` as before; when fewer than four folders are waiting, it leaves the next one it meets to the others instead of going in. What depends on the order is kept by piece and joined afterwards in the order one walker would have met it, so the figures, the children and the shared files come out exactly as before (`--self-test scan`).
+
+Release builds taking turns, on a 32-core Mac with other work running (load 14 to 60):
+
+| Scan | One thread a category | Four walkers |
+| --- | --- | --- |
+| Shaped like a home, 395,000 files, nine in ten of them in one category | 2.9 to 3.2 s | 1.6 s |
+| The same with background priority | 7.7 s | 3.4 s |
+| The same from a disk image attached afresh | 11.9 s | 8.3 s |
+| The same with 0.3 ms added for every folder, as on a slow disk | 24.1 s | 6.8 s |
+| `/Applications`, 540,000 files, already in the cache | 4.4 s | 2.0 s |
+| Eight categories of one size | 0.86 to 1.28 s | 0.93 to 1.39 s |
+
+The last row is the price: with nothing to share out, eight threads were a little quicker than four, by less than either varies from run to run, for 1.7 times the processor time. Elsewhere it is the four that cost more, up to 1.7 times, and 5 MB more memory at the peak. With more than four categories of one size, four grow first and the rest after them.
+
+Asking for a whole folder's attributes in one call (`getattrlistbulk`) in place of `fts` was tried in a sketch and was no faster. The number of folders kept waiting made no difference between 1 and 16.
+
 ## Debugging
 
 ```bash
@@ -467,7 +486,8 @@ $BIN --self-test watch           # crash report headers from fixtures, coalescin
 $BIN --self-test health          # the SMART decoder on a made-up log, accessories from made-up entries, the low-battery event, one live read
 $BIN status                      # the command itself: any of status, cpu, graphics, memory, thermals, network, power, storage, apps, usb, timeline
 $BIN --bench-draw                # wall and CPU time per bar redraw, per pixel format
-$BIN --scan-test /Applications   # time the disk walker on one folder
+$BIN --scan-test /Applications   # time a scan of one folder; a number after it sets how many walkers share it
+$BIN --self-test scan            # the shared-out scan against a single walker, on an odd made-up tree in a temporary folder
 open -n -W build/Dotmeter.app --args --scan-report /tmp/report.txt   # full real scan, totals written to a file
 $BIN --clear-test <temp folder>  # run the real delete path; refuses anything outside a temp directory
 $BIN --remove-test <temp path> delete|trash   # single-item removal, same guard
