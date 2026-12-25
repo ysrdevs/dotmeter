@@ -14,8 +14,8 @@ struct RunnersPage: View {
                     NoRunnersCard(width: gridWidth)
                 } else {
                     MeterCard(model: RunnersMeter.model(picture, memory: memory(s.memory, holding: picture.held), now: s.timestamp, most: columns == 1 ? 7 : 16), width: gridWidth)
-                    LoadedModelsPanel(loaded: picture.loaded, quiet: picture.runners.allSatisfy { !$0.answering }, now: s.timestamp, width: gridWidth)
-                    InstalledModelsPanel(installed: picture.installed, loaded: Set(picture.loaded.flatMap { [$0.id, $0.model.runner.rawValue + "|" + $0.model.title] }), columns: columns, width: gridWidth)
+                    LoadedModelsPanel(loaded: picture.loaded, quiet: picture.runners.allSatisfy { !$0.answering }, waiting: picture.waiting, now: s.timestamp, width: gridWidth)
+                    InstalledModelsPanel(installed: picture.installed, loaded: Set(picture.loaded.flatMap { [$0.id, $0.model.runner.rawValue + "|" + $0.model.title] }), waiting: picture.waiting, columns: columns, width: gridWidth)
                     RunnersPanel(runners: picture.runners, total: s.memory.total, width: gridWidth)
                 }
             } else {
@@ -54,8 +54,9 @@ struct RunnersPage: View {
         guard let picture else { return "Looking for runners" }
         guard let first = picture.runners.first else { return "No runner found" }
         var parts = [picture.runners.count == 1 ? first.kind.title + (first.version.map { " \($0)" } ?? "") : "\(picture.runners.count) runners"]
-        parts.append(picture.loaded.isEmpty ? "nothing loaded" : "\(picture.loaded.count) loaded")
+        if !picture.loaded.isEmpty || !picture.waiting { parts.append(picture.loaded.isEmpty ? "nothing loaded" : "\(picture.loaded.count) loaded") }
         if !picture.installed.isEmpty { parts.append("\(picture.installed.count) on disk") }
+        if picture.waiting { parts.append("still looking") }
         return parts.joined(separator: " · ")
     }
 }
@@ -105,9 +106,10 @@ enum RunnersMeter {
         let count = picture.loaded.count
         // A runner seen only through an API that gives no sizes, with no process of its own to go by.
         let unknown = count > 0 && sized.isEmpty
-        let status = count == 0 ? "No models loaded; \(Format.bytes(free)) free" : "\(RunnerMath.loadedPhrase(count)), \(unknown ? "size not reported" : Format.bytes(held)); \(Format.bytes(free)) free"
+        let sofar = picture.waiting ? " so far" : ""
+        let status = count == 0 ? "No models loaded\(sofar); \(Format.bytes(free)) free" : "\(RunnerMath.loadedPhrase(count))\(sofar), \(unknown ? "size not reported" : Format.bytes(held)); \(Format.bytes(free)) free"
 
-        var footer: MeterFooter = .success(count == 0 ? "Nothing is loaded, so no memory is held by models." : "Loaded and ready. \(Format.bytes(free)) is free for more.")
+        var footer: MeterFooter = .success(picture.waiting ? "Waiting for the other runners to answer." : count == 0 ? "Nothing is loaded, so no memory is held by models." : "Loaded and ready. \(Format.bytes(free)) is free for more.")
         if memory.pressure != .normal, let largest = sized.first {
             footer = .suggestion(icon: .symbol("exclamationmark.triangle.fill"), rgb: PX.orange, text: "Memory is tight. \(largest.model.title) holds \(Format.bytes(largest.model.size ?? 0)).", action: nil)
         } else if let next = picture.loaded.filter({ ($0.model.expires ?? .distantFuture).timeIntervalSince(now) < 366 * 86_400 }).min(by: { ($0.model.expires ?? .distantFuture) < ($1.model.expires ?? .distantFuture) }),
@@ -188,6 +190,8 @@ struct LoadedModelsPanel: View {
     var loaded: [RunnersModel.Loaded]
     /// No runner is answering, so nothing can be said about what is loaded.
     var quiet: Bool
+    /// Some runner has yet to answer for the first time.
+    var waiting: Bool
     var now: Date
     var width: CGFloat
     @Environment(RunnersModel.self) private var runners
@@ -211,7 +215,7 @@ struct LoadedModelsPanel: View {
                 }
                 VStack(spacing: 1) {
                     if loaded.isEmpty {
-                        EmptyLine(text: quiet ? "The runner is not answering, so what it has loaded cannot be read." : "Nothing is loaded. A model loads when something asks it a question.")
+                        EmptyLine(text: quiet ? "The runner is not answering, so what it has loaded cannot be read." : waiting ? "Nothing is loaded so far. Another runner has yet to answer." : "Nothing is loaded. A model loads when something asks it a question.")
                     }
                     ForEach(loaded) { entry in
                         LoadedModelRow(entry: entry, speed: runners.speeds[entry.id], busy: runners.isMeasuring, now: now, wide: isWide) {
@@ -393,6 +397,8 @@ struct InstalledModelsPanel: View {
     var installed: [RunnerModel]
     /// Ids of the models that are in memory, to mark them here.
     var loaded: Set<String>
+    /// Some runner has yet to answer for the first time.
+    var waiting: Bool
     var columns: Int
     var width: CGFloat
     @State private var showAll = false
@@ -406,7 +412,7 @@ struct InstalledModelsPanel: View {
             VStack(alignment: .leading, spacing: 0) {
                 if installed.isEmpty {
                     PXDivider().padding(.top, 14)
-                    EmptyLine(text: "No models on disk that a runner lists.")
+                    EmptyLine(text: waiting ? "No models on disk so far. Another runner has yet to answer." : "No models on disk that a runner lists.")
                         .padding(.horizontal, 12)
                         .padding(.vertical, 8)
                 } else {
@@ -528,6 +534,7 @@ struct RunnersPanel: View {
     }
 
     private func status(_ runner: RunnersModel.Runner) -> String {
+        if runner.waiting { return "waiting for its answer" }
         guard runner.answering else { return "not answering on port \(runner.port)" }
         if runner.loaded == 0, runner.installed == nil, let note = runner.note { return note }
         var parts = [runner.loaded == 0 ? "none loaded" : "\(runner.loaded) loaded"]
@@ -563,7 +570,7 @@ struct RunnersPanel: View {
                 if !wide {
                     Text(status(runner))
                         .font(PX.font(11.5))
-                        .foregroundStyle(runner.answering ? PX.tertiary : PX.orange.color(0.9))
+                        .foregroundStyle(runner.answering || runner.waiting ? PX.tertiary : PX.orange.color(0.9))
                         .lineLimit(1)
                 }
             }
@@ -571,7 +578,7 @@ struct RunnersPanel: View {
             Spacer(minLength: 10)
             if wide {
                 Text(status(runner))
-                    .foregroundStyle(runner.answering ? PX.secondary : PX.orange.color(0.9))
+                    .foregroundStyle(runner.answering || runner.waiting ? PX.secondary : PX.orange.color(0.9))
                     .lineLimit(1)
                     .frame(width: columns[0], alignment: .trailing)
                 Text(process.map { "\($0.count)" } ?? "—")
