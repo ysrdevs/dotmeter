@@ -210,7 +210,7 @@ final class NetworkSampler {
             stats.listeners = Self.group(readings, into: groups)
             stats.listenersMeasured = true
             stats.firewall = portSampler.firewallOn()
-        } else if !wantPorts {
+        } else {
             stats.listeners = []
             stats.listenersMeasured = false
         }
