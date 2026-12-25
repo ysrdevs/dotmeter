@@ -20,6 +20,7 @@ struct SettingsView: View {
 
     private var helperStatus: String {
         switch helper.state {
+        case .unknown: return "Checking…"
         case .on: return "On: uninstalls need no password"
         case .needsApproval: return "Waiting to be allowed in Login Items"
         case .off: return "Off: the first uninstall that needs it asks"

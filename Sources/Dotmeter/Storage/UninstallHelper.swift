@@ -17,6 +17,8 @@ import DotmeterShared
 @Observable
 final class UninstallHelper {
     enum State: Equatable {
+        /// macOS has not been asked yet.
+        case unknown
         /// Not registered with macOS.
         case off
         /// Registered, waiting for the user to allow it under Login Items & Extensions.
@@ -26,7 +28,7 @@ final class UninstallHelper {
         case missing
     }
 
-    private(set) var state: State = .off
+    private(set) var state: State = .unknown
     private(set) var lastError: String?
     /// The Login Items window is open and an uninstall is waiting for Dotmeter to be allowed there.
     private(set) var asking = false
@@ -36,8 +38,8 @@ final class UninstallHelper {
     @ObservationIgnored private let service = SMAppService.daemon(plistName: HelperInfo.plistName)
     @ObservationIgnored private var connection: NSXPCConnection?
 
-    init() { refresh() }
-
+    /// Asks macOS. It nearly always answers in 14 ms and now and then takes half a second, so this is not done at
+    /// launch: Settings asks when it opens, and an uninstall asks before it starts.
     func refresh() {
         let bundled = FileManager.default.fileExists(atPath: Bundle.main.bundleURL.appendingPathComponent("Contents/Library/LaunchDaemons/\(HelperInfo.plistName)").path)
         guard bundled else { state = .missing; return }
