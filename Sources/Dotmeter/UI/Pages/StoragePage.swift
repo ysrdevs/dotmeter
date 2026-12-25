@@ -56,9 +56,9 @@ struct StoragePage: View {
     }
 
     private var subtitle: String {
-        let volume = storage.volume
-        let name = volume.name.isEmpty ? "Startup disk" : volume.name
-        return volume.format.isEmpty ? name : "\(name) · \(volume.format)"
+        let name = storage.volume.name.isEmpty ? "Startup disk" : storage.volume.name
+        let format = storage.volumeDetails.format
+        return format.isEmpty ? name : "\(name) · \(format)"
     }
 }
 
@@ -117,7 +117,7 @@ struct VolumePanel: View {
         PXPanel(title: "Disk", caption: scanned, width: PX.cardWidth) {
             VStack(alignment: .leading, spacing: 0) {
                 // Used, reclaimable and free as one strip.
-                VolumeStrip(used: max(0, used - volume.purgeable), reclaimable: volume.purgeable, free: volume.free)
+                VolumeStrip(used: max(0, used - storage.volumeDetails.reclaimable), reclaimable: storage.volumeDetails.reclaimable, free: volume.free)
                     .padding(.top, 15)
                     .padding(.horizontal, PX.inset)
                 HStack(spacing: 14) {
@@ -133,7 +133,7 @@ struct VolumePanel: View {
                     PXStatRow(label: "Capacity", value: StorageModel.gb(volume.capacity))
                     PXStatRow(label: "Used", value: StorageModel.gb(used), detail: "includes what macOS can reclaim")
                     PXStatRow(label: "Free now", value: StorageModel.gb(volume.free))
-                    PXStatRow(label: "Reclaimable by macOS", value: StorageModel.gb(volume.purgeable), detail: "snapshots and purgeable caches")
+                    PXStatRow(label: "Reclaimable by macOS", value: StorageModel.gb(storage.volumeDetails.reclaimable), detail: "snapshots and purgeable caches")
                     PXStatRow(label: "Shared between files", value: storage.phase == .unscanned ? "—" : StorageModel.gb(storage.sharedSkipped), detail: "clones and hard links, counted once")
                     if let snapshot = monitor.snapshot {
                         // What the drives are doing and have done: requests and how long each takes, the totals
