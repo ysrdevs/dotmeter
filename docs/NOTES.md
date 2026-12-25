@@ -234,7 +234,7 @@ While one item is being removed its row shows the work: the dot strip drains fro
 
 Moving something to the Trash does not free space yet; the status line says how much emptying it will free. If macOS refuses (an app owned by another user, for example), the card says why.
 
-Sizes are decimal (as Finder shows them). A full scan of a 2 TB disk takes about three minutes on an M3 Ultra.
+Sizes are decimal (as Finder shows them). A full scan of a 2 TB disk takes about three minutes on an M3 Ultra. (That was before the last walkers shared what is left, see Performance.)
 
 ### Uninstalling an app
 
@@ -428,6 +428,33 @@ Other things that mattered: counting numbers re-lay out text every frame, so the
 
 Measurement traps: nothing redraws while the display is asleep, so CPU readings taken then look far better than reality (`DOTMETER_LOG_FPS=1` prints the real update rate); graphics memory comes and goes, so one `footprint` reading can show 11 MB or 459 MB for the same page and has to be taken every few seconds; and the unsigned binary in `.build/` blocks on a Keychain prompt, so always test the signed bundle in `build/`.
 
+### The storage scan
+
+A Scan walks each category on a thread of its own, and used to last as long as the largest category took, while that thread mostly waited for the drive. Now the last walkers share what is left (`WalkPool`). Each category still has its own walker, so all of them grow from the start. A walker that is done goes home until four are left, or as many as the Mac has cores if that is fewer. Those stay, and whoever is still walking leaves the next folder it meets to them instead of going in. With one core nothing is shared and it works as it did.
+
+What depends on the order (which name of a shared file counts first, the first of two largest files, the list of children) is kept by piece and joined afterwards in the order one walker would have met it, so the figures come out the same whoever walked what.
+
+Every piece starts as not `complete` and is only marked so when it has been walked to its end. If any piece is not, the whole scan is not, and the card shows no figures and asks for another Scan: people delete by these figures, and one that is too small is worse than none.
+
+Release builds taking turns, medians, on a 32-core Mac with other work running (load 7 to 20):
+
+| Scan | Before | Now |
+| --- | --- | --- |
+| Shaped like a home, 395,000 files, nine in ten of them in one category | 2.63 s | 1.43 s |
+| The same with four threads to be had | 2.26 s | 1.07 s |
+| The same with two | 2.25 s | 1.56 s |
+| The same with one | 2.40 s | 2.40 s |
+| The same with background priority | 8.5 s | 3.4 s |
+| The same with 0.3 ms added for every folder, as on a slow disk | 24.2 s | 6.8 s |
+| `/Applications`, 540,000 files, already in the cache | 3.7 s | 1.8 s |
+| Eight categories of one size | 0.80 s | 0.80 s |
+
+It costs up to 1.8 times the processor time where it is faster, and 4 MB more memory at the peak. A fixed pool of four for everything was tried first: eight categories of one size were 3 to 9% slower with it, and four of them grew before the rest did.
+
+Asking for a whole folder's attributes in one call (`getattrlistbulk`) in place of `fts` was tried in a sketch and was no faster.
+
+`--self-test scan` compares the shared scan with a single walker over many runs with random delays, calls scans off half-way, and changes files while they are walked. Twenty faults were put in one at a time, and it fails for each: a folder lost or walked twice, a walker that leaves early, pieces joined in the wrong order, a stopped scan taken for a whole one.
+
 ## Debugging
 
 ```bash
@@ -467,7 +494,8 @@ $BIN --self-test watch           # crash report headers from fixtures, coalescin
 $BIN --self-test health          # the SMART decoder on a made-up log, accessories from made-up entries, the low-battery event, one live read
 $BIN status                      # the command itself: any of status, cpu, graphics, memory, thermals, network, power, storage, apps, usb, timeline
 $BIN --bench-draw                # wall and CPU time per bar redraw, per pixel format
-$BIN --scan-test /Applications   # time the disk walker on one folder
+$BIN --scan-test /Applications   # time a scan of one folder; a number after it sets how many share it at most
+$BIN --self-test scan            # the shared-out scan against a single walker, on an odd made-up tree in a temporary folder
 open -n -W build/Dotmeter.app --args --scan-report /tmp/report.txt   # full real scan, totals written to a file
 $BIN --clear-test <temp folder>  # run the real delete path; refuses anything outside a temp directory
 $BIN --remove-test <temp path> delete|trash   # single-item removal, same guard

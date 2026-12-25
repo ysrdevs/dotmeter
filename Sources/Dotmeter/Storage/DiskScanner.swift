@@ -38,6 +38,8 @@ enum DirectoryWalker {
     }
 
     struct Stats {
+        /// Every folder was gone through to its end. False until then, so that one that was forgotten shows.
+        var complete = false
         var bytes: Int64 = 0
         var files = 0
         var denied = false
@@ -53,26 +55,37 @@ enum DirectoryWalker {
     private static let videoExt: Set<String> = ["mov", "mp4", "m4v", "mkv", "avi", "webm"]
     private static let songExt: Set<String> = ["mp3", "m4a", "aac", "flac", "wav", "aiff", "alac", "m4p"]
 
-    static func walk(_ root: String, cancelled: () -> Bool, tick: (_ bytes: Int64, _ path: String) -> Void) -> Stats {
+    /// Measures one folder on the calling thread.
+    static func walk(_ root: String, cancelled: () -> Bool, tick: @escaping (_ bytes: Int64, _ path: String) -> Void) -> Stats {
+        let pool = WalkPool([[root]], sharing: 1) { _, bytes, path, _ in tick(bytes, path) }
+        pool.work(as: 0, cancelled: cancelled)
+        return pool.results()[0][0]
+    }
+
+    /// Goes through a piece, except for the folders in it that are left to `pool`. It is `complete` unless told to stop.
+    /// `counter` goes on from one piece to the next, so that many small ones do not go by in silence.
+    static func walk(_ piece: WalkPool.Piece, in pool: WalkPool, counter: inout Int, cancelled: () -> Bool) {
         var stats = Stats()
-        guard let cRoot = strdup(root) else { return stats }
+        defer { piece.stats = stats }
+        guard let cRoot = strdup(piece.path) else { return }
         defer { free(cRoot) }
         var argv: [UnsafeMutablePointer<CChar>?] = [cRoot, nil]
         guard let stream = fts_open(&argv, FTS_PHYSICAL | FTS_NOCHDIR | FTS_XDEV, nil) else {
+            // A root that cannot be opened is shown as one. A folder left by another walker would only be missing.
             stats.denied = true
-            return stats
+            stats.complete = piece.level == 0
+            return
         }
+        stats.complete = true
         defer { fts_close(stream) }
 
         let nameOffset = MemoryLayout<FTSENT>.offset(of: \FTSENT.fts_name) ?? 0
         var childName: String?
         var childBytes: Int64 = 0
-        // Shared files are counted in full the first time this walk sees them, so the running total looks right
-        // while scanning; the final split between folders is settled by `resolve` afterwards.
-        var seenHere = Set<UInt64>()
-        var optimistic: Int64 = 0
-        var counter = 0
-        var lastTick = DispatchTime.now().uptimeNanoseconds
+        var device = piece.device
+        // What the running total has been told of.
+        var toldBytes: Int64 = 0
+        var toldShared = 0
 
         func name(_ entry: UnsafeMutablePointer<FTSENT>) -> String {
             let pointer = UnsafeRawPointer(entry).advanced(by: nameOffset).assumingMemoryBound(to: CChar.self)
@@ -83,16 +96,38 @@ enum DirectoryWalker {
             childName = nil
             childBytes = 0
         }
+        func display() -> String { childName.map { piece.path + "/" + $0 } ?? piece.display }
+        func tell() {
+            pool.progress(piece.root.group, bytes: stats.bytes - toldBytes, shared: stats.shared[toldShared...], path: display())
+            toldBytes = stats.bytes
+            toldShared = stats.shared.count
+        }
 
         while let entry = fts_read(stream) {
             let info = Int32(entry.pointee.fts_info)
-            let level = Int(entry.pointee.fts_level)
+            let level = piece.level + Int(entry.pointee.fts_level)
             switch info {
             case FTS_D:
                 if level == 0, entry.pointee.fts_statp == nil { stats.denied = true }
+                let itsDevice = entry.pointee.fts_statp?.pointee.st_dev
+                if entry.pointee.fts_level == 0 {
+                    // The piece itself. If another walker left it here, that one has already met it by name, and made
+                    // sure it was on the root's volume; a disk may have been mounted there since.
+                    if device == nil { device = itsDevice }
+                    if itsDevice != device { fts_set(stream, entry, FTS_SKIP) }
+                    break
+                }
                 if level == 1 {
                     flushChild()
                     childName = name(entry)
+                }
+                // Another volume's folder stays here, where fts knows not to go in.
+                if itsDevice == device, pool.isLow, let path = String(validatingUTF8: entry.pointee.fts_path) {
+                    let child = piece.level > 0 ? piece.child : Int32(stats.children.count)
+                    let part = WalkPool.Piece(root: piece.root, path: path, level: level, child: child, device: device, display: display())
+                    piece.given.append((part, stats.shared.count))
+                    fts_set(stream, entry, FTS_SKIP)
+                    pool.leave(part)
                 }
             case FTS_F, FTS_SL, FTS_SLNONE, FTS_DEFAULT:
                 var size = entry.pointee.fts_statp.map { Int64($0.pointee.st_blocks) * 512 } ?? 0
@@ -111,9 +146,8 @@ enum DirectoryWalker {
                         }
                     }
                     if let sharedKey {
-                        let childIndex = level == 1 ? Int32(stats.children.count) : (childName == nil ? -1 : Int32(stats.children.count))
+                        let childIndex = piece.level > 0 ? piece.child : level == 1 ? Int32(stats.children.count) : (childName == nil ? -1 : Int32(stats.children.count))
                         stats.shared.append(Shared(key: sharedKey, full: size, own: own, child: childIndex))
-                        optimistic += seenHere.insert(sharedKey).inserted ? size : own
                         size = 0
                     }
                 }
@@ -133,7 +167,10 @@ enum DirectoryWalker {
                             let ext = fileName[fileName.index(after: dot)...].lowercased()
                             if photoExt.contains(ext) { stats.photos += 1 } else if videoExt.contains(ext) { stats.videos += 1 } else if songExt.contains(ext) { stats.songs += 1 }
                         }
-                        if size > (stats.largestFile?.bytes ?? 64_000_000) { stats.largestFile = (fileName, size) }
+                        if size > (stats.largestFile?.bytes ?? 64_000_000) {
+                            stats.largestFile = (fileName, size)
+                            piece.givenBeforeLargest = piece.given.count
+                        }
                     }
                 }
             case FTS_DNR, FTS_ERR, FTS_NS:
@@ -143,18 +180,16 @@ enum DirectoryWalker {
             }
 
             counter += 1
-            if counter & 0x3FF == 0 {
-                let now = DispatchTime.now().uptimeNanoseconds
-                if now &- lastTick > 45_000_000 {
-                    lastTick = now
-                    if cancelled() { break }
-                    let display = childName.map { root + "/" + $0 } ?? root
-                    tick(stats.bytes + optimistic, display)
+            if counter & 0xFF == 0 {
+                if cancelled() {
+                    stats.complete = false
+                    break
                 }
+                tell()
             }
         }
+        tell()
         flushChild()
-        return stats
     }
 
     /// Settles who counts each shared file: the first folder to claim it gets the whole file, later ones only
@@ -233,60 +268,49 @@ struct DiskStorageBackend: StorageBackend {
     static let priority = ["apps", "developer", "photos", "movies", "music", "caches", "trash", "documents", libraryID]
 
     func scan(update: @escaping @Sendable (StorageScanUpdate) -> Void) async -> StorageScanResult {
-        let roots = Self.roots()
-        let totalRoots = max(1, roots.values.reduce(0) { $0 + $1.count })
-        let done = Counter()
+        await Self.measure(Self.roots(), update: update)
+    }
 
-        var walked: [String: ([DirectoryWalker.Stats], [String])] = [:]
-        await withTaskGroup(of: (String, [DirectoryWalker.Stats], [String]).self) { group in
-            for (id, paths) in roots {
-                group.addTask {
-                    var all: [DirectoryWalker.Stats] = []
-                    var base: Int64 = 0
-                    for path in paths {
-                        let stats = DirectoryWalker.walk(path, cancelled: { Task.isCancelled }) { bytes, current in
-                            update(StorageScanUpdate(id: id, bytes: Double(base + bytes), path: Self.abbreviate(current), fraction: Double(done.value) / Double(totalRoots)))
-                        }
-                        base += stats.bytes + stats.shared.reduce(Int64(0)) { $0 + $1.own }
-                        all.append(stats)
-                        let finished = done.increment()
-                        update(StorageScanUpdate(id: id, bytes: Double(base), path: Self.abbreviate(path), fraction: Double(finished) / Double(totalRoots)))
-                    }
-                    return (id, all, paths)
-                }
-            }
-            for await (id, stats, paths) in group { walked[id] = (stats, paths) }
+    /// The scan itself, over any folders.
+    static func measure(_ roots: [String: [String]], sharing: Int = WalkPool.usualSharing, update: @escaping @Sendable (StorageScanUpdate) -> Void) async -> StorageScanResult {
+        let ids = priority.filter { roots[$0] != nil }
+        let pool = WalkPool(ids.map { roots[$0] ?? [] }, sharing: sharing) { group, bytes, path, fraction in
+            update(StorageScanUpdate(id: ids[group], bytes: Double(bytes), path: abbreviate(path), fraction: fraction))
         }
+        await withTaskGroup(of: Void.self) { group in
+            for walker in 0..<pool.walkers { group.addTask { pool.work(as: walker) { Task.isCancelled } } }
+        }
+        let walked = Dictionary(uniqueKeysWithValues: zip(ids, pool.results()))
 
         // Shared storage is handed out in a fixed order, so a game that is cloned into the home folder
         // counts under Apps every time rather than under whichever folder was reached first.
         var result = StorageScanResult()
         let deduper = ScanDeduper()
-        for id in Self.priority {
-            guard var (stats, paths) = walked[id] else { continue }
+        for id in priority {
+            guard var stats = walked[id], let paths = roots[id] else { continue }
+            if stats.contains(where: { !$0.complete }) { result.complete = false }
             for i in stats.indices { DirectoryWalker.resolve(&stats[i], with: deduper) }
             let bytes = stats.reduce(Int64(0)) { $0 + $1.bytes }
-            if stats.contains(where: \.denied), id != Self.libraryID { result.denied = true }
+            if stats.contains(where: \.denied), id != libraryID { result.denied = true }
             var children: [StorageChild] = []
             for (stat, path) in zip(stats, paths) {
-                let prefix = id == Self.libraryID ? (path as NSString).lastPathComponent + "/" : ""
+                let prefix = id == libraryID ? (path as NSString).lastPathComponent + "/" : ""
                 children += stat.children.map { StorageChild(name: prefix + $0.name, path: path + "/" + $0.name, bytes: Double($0.bytes)) }
             }
             children.sort { $0.bytes > $1.bytes }
-            if id == Self.libraryID {
+            if id == libraryID {
                 // Itemizes System data; its total stays "whatever is used and not in a category".
                 result.children["system"] = Array(children.prefix(40))
                 result.libraryBytes = Double(bytes)
-                paths = []
                 continue
             }
             result.bytes[id] = Double(bytes)
             // Caches and Trash keep everything (they can be cleared); the rest keep their largest items for the detail view.
             result.children[id] = (id == "caches" || id == "trash") ? children : Array(children.prefix(40))
-            result.details[id] = Self.detail(for: id, stats: stats, children: children)
+            result.details[id] = detail(for: id, stats: stats, children: children)
         }
         if let top = result.children["system"]?.first, top.bytes > 0 {
-            result.details["system"] = "macOS and what apps keep in Library. \(top.name) is the largest at \(Self.gb(top.bytes))."
+            result.details["system"] = "macOS and what apps keep in Library. \(top.name) is the largest at \(gb(top.bytes))."
         } else {
             result.details["system"] = "macOS, app data and everything kept out of sight."
         }
