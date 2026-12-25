@@ -89,26 +89,63 @@ extension DebugTools {
         check("a locked folder at the top of a category is reported, one further down is not", alone.map(\.denied) == [false, false, true, false], alone.map(\.denied))
         check("every file that shares its storage is noticed", alone[0].shared.count == 8 * 2 + 1 + 9, alone[0].shared.count)
 
-        // Shared out in different ways: with every folder left to somebody else, hardly any, and more hands than usual.
-        for (walkers, backlog) in [(2, 1), (4, 4), (4, Int.max), (8, Int.max)] {
-            var different = 0
-            for _ in 0..<12 {
-                let pool = WalkPool([paths], walkers: walkers, backlog: backlog) { _, _, _, _ in }
-                await withTaskGroup(of: Void.self) { group in
-                    for _ in 0..<walkers { group.addTask { pool.work { false } } }
+        /// Every folder in one pool, with walkers that dawdle at random.
+        @Sendable func shared(_ groups: [[String]], sharing: Int, backlog: Int = 4) async -> [DirectoryWalker.Stats] {
+            let pool = WalkPool(groups, sharing: sharing, backlog: backlog) { _, _, _, _ in }
+            await withTaskGroup(of: Void.self) { group in
+                for walker in 0..<pool.walkers {
+                    group.addTask {
+                        pool.work(as: walker) {
+                            if Int.random(in: 0..<8) == 0 { usleep(.random(in: 1...400)) }
+                            return false
+                        }
+                    }
                 }
-                different += zip(pool.results()[0], alone).filter { text($0) != text($1) }.count
             }
-            check("\(walkers) walkers, \(backlog == .max ? "every folder" : "up to \(backlog)") left to others: the same, in the same order", different == 0, "\(different) different")
+            return pool.results().flatMap { $0 }
         }
+        // As one group, so that everything is shared, and as a group each.
+        for (sharing, backlog) in [(1, 4), (2, 1), (4, 4), (4, Int.max), (8, Int.max)] {
+            var different = 0
+            for round in 0..<20 {
+                let got = await shared(round % 2 == 0 ? [paths] : paths.map { [$0] }, sharing: sharing, backlog: backlog)
+                different += zip(got, alone).filter { text($0) != text($1) }.count
+            }
+            check("\(sharing) sharing, \(backlog == .max ? "every folder" : "up to \(backlog)") left to others: the same, in the same order", different == 0, "\(different) different")
+        }
+
+        // Nobody goes home while there may be work. There is one root, so the second walker finds nothing at first.
+        var together = 0
+        for _ in 0..<10 {
+            let pool = WalkPool([[paths[2]]], sharing: 2, backlog: .max) { _, _, _, _ in }
+            let count = Counter(), arrived = DispatchSemaphore(value: 0)
+            await withTaskGroup(of: Void.self) { group in
+                for walker in 0..<2 {
+                    group.addTask {
+                        var walked = false
+                        arrived.signal()
+                        pool.work(as: walker) {
+                            if !walked {
+                                walked = true
+                                if count.increment() == 1 { for _ in 0..<2 { _ = arrived.wait(timeout: .now() + 1) }; usleep(20_000) }
+                            }
+                            return false
+                        }
+                    }
+                }
+            }
+            if count.value == 2 { together += 1 }
+        }
+        check("no walker goes home while another may leave it something", together > 5, "\(together) of 10")
 
         // The scan as a whole: what it says on the way, and who counts what is shared between categories.
         let roots = Dictionary(uniqueKeysWithValues: zip(ids, paths.map { [$0] }))
         let first = await DiskStorageBackend.measure(roots) { _ in }
         var different = 0, falls = 0, unfinished = 0
-        for _ in 0..<12 {
+        for round in 0..<12 {
             let log = ScanLog()
-            if text(await DiskStorageBackend.measure(roots) { log.add($0) }) != text(first) { different += 1 }
+            let result = await DiskStorageBackend.measure(roots, sharing: [1, 2, 4][round % 3]) { log.add($0) }
+            if text(result) != text(first) || !result.complete { different += 1 }
             falls += log.falls
             if log.furthest != 1 { unfinished += 1 }
         }
@@ -117,30 +154,102 @@ extension DebugTools {
         let copies = first.children["documents"]?.first { $0.name == "Work" }?.bytes ?? .infinity
         check("what Apps and Documents share counts under Apps", first.bytes["apps"] ?? 0 >= 200_000 && copies < 200_000, copies)
 
-        // Stopped before and during, and a folder that goes away while it is walked.
-        let task = Task { await DiskStorageBackend.measure(roots) { _ in } }
-        task.cancel()
-        _ = await task.value
-        check("a scan that is called off comes back", true)
-        let gone = base + "/documents/Going"
+        // Called off at any moment and started again: it says so itself, is silent afterwards, and the next is whole.
+        var passedOff = 0, late = 0, spoiled = 0
+        for round in 0..<30 {
+            let log = ScanLog()
+            let task = Task { await DiskStorageBackend.measure(roots) { log.add($0) } }
+            usleep(UInt32(round * 100))
+            task.cancel()
+            let result = await task.value
+            let heard = log.count
+            if result.complete, text(result) != text(first) { passedOff += 1 }
+            if text(await DiskStorageBackend.measure(roots) { _ in }) != text(first) { spoiled += 1 }
+            if log.count != heard { late += 1 }
+        }
+        check("a scan that is called off never passes for a whole one", passedOff == 0, passedOff)
+        check("nothing is heard from it afterwards, and the next scan is whole", late == 0 && spoiled == 0, "\(late) \(spoiled)")
+        let never = WalkPool([paths], sharing: 1) { _, _, _, _ in }
+        check("a folder nobody walked is not taken for an empty one", never.results()[0].allSatisfy { !$0.complete })
+        let halted = WalkPool([[paths[2]]], sharing: 1) { _, _, _, _ in }
+        var asked = 0
+        halted.work(as: 0) { asked += 1; return asked > 1 }
+        check("nor one that was left half-way", !halted.results()[0][0].complete && halted.results()[0][0].files > 0)
+
+        await checkModel(check)
+
+        // Folders and files that come and go while they are walked, at the top of a category and further down. All
+        // the rest has to come out as it does in peace.
+        let going = [base + "/documents/Going", base + "/documents/Many/3/Going"]
+        func rest(_ stats: DirectoryWalker.Stats) -> String {
+            var stats = stats
+            let names = stats.children.map(\.name) + ["none"]
+            let shared = stats.shared.map { "\($0.key) \($0.full) \($0.own) \(names[$0.child < 0 ? names.count - 1 : Int($0.child)])\n" }.joined()
+            for index in stats.children.indices where ["Going", "Many"].contains(stats.children[index].name) { stats.bytes -= stats.children[index].bytes }
+            stats.children.removeAll { ["Going", "Many"].contains($0.name) }
+            (stats.files, stats.shared) = (0, [])
+            return text(stats) + shared
+        }
         let mover = Task.detached {
             while !Task.isCancelled {
-                for i in 0..<20 { try? FileManager.default.createDirectory(atPath: gone + "/\(i)/x", withIntermediateDirectories: true) }
-                try? FileManager.default.removeItem(atPath: gone)
+                for path in going {
+                    for i in 0..<12 {
+                        try? FileManager.default.createDirectory(atPath: path + "/\(i)/x", withIntermediateDirectories: true)
+                        FileManager.default.createFile(atPath: path + "/\(i)/x/file", contents: Data(count: 5000))
+                    }
+                    try? FileManager.default.removeItem(atPath: path)
+                }
             }
         }
-        var steady = true
-        for _ in 0..<40 {
-            let pool = WalkPool([paths], walkers: 4, backlog: .max) { _, _, _, _ in }
-            await withTaskGroup(of: Void.self) { group in for _ in 0..<4 { group.addTask { pool.work { false } } } }
-            let stats = pool.results()[0][2]
-            steady = steady && stats.files == alone[2].files && stats.bytes == alone[2].bytes
+        var unsteady = 0
+        for round in 0..<60 {
+            let got = await shared([paths], sharing: [2, 4, 8][round % 3], backlog: .max)
+            let files = got[2].files - alone[2].files
+            if zip(got, alone).contains(where: { rest($0) != rest($1) || !$0.complete }) || !(0...24).contains(files) { unsteady += 1 }
         }
         mover.cancel()
         await mover.value
-        check("a folder that comes and goes leaves the rest as it is", steady)
+        check("what comes and goes during a walk leaves the rest as it is", unsteady == 0, unsteady)
         print(failed == 0 ? "all checks pass" : "\(failed) FAILED")
     }
+
+    /// What the storage page does with a scan that left something out, and with a second Scan during the first.
+    @MainActor
+    private static func checkModel(_ check: (String, Bool, Any) -> Void) async {
+        let disk = FaultyDisk()
+        let storage = StorageModel(backend: disk, remembers: false)
+        func scan() async {
+            storage.scan()
+            storage.scan()
+            for _ in 0..<200 where storage.phase == .scanning { try? await Task.sleep(for: .milliseconds(20)) }
+        }
+        await scan()
+        check("a second Scan during the first starts nothing", disk.scans == 1 && storage.phase == .ready, disk.scans)
+        check("a whole scan is shown", storage.bytes["caches"] == 5e9 && storage.children["caches"]?.count == 1, storage.bytes)
+        disk.complete = false
+        await scan()
+        check("one that left something out is not: no figures, nothing to clear, and it says why",
+              storage.phase == .unscanned && storage.bytes.isEmpty && storage.children.isEmpty && storage.notice != nil, "\(storage.phase) \(storage.bytes)")
+        disk.complete = true
+        await scan()
+        check("and the next whole one is", storage.phase == .ready && storage.bytes["caches"] == 5e9 && storage.notice == nil, storage.phase)
+    }
+}
+
+/// A made-up disk for the self-test, whose scans can come back with something left out.
+private final class FaultyDisk: StorageBackend, @unchecked Sendable {
+    var complete = true
+    var scans = 0
+    var isDemo: Bool { false }
+    func volume() -> StorageVolume { StorageVolume(capacity: 100e9, free: 50e9, purgeable: 0, name: "Made up", format: "APFS") }
+    func scan(update: @escaping @Sendable (StorageScanUpdate) -> Void) async -> StorageScanResult {
+        scans += 1
+        update(StorageScanUpdate(id: "caches", bytes: 1e9, path: "", fraction: 0.5))
+        let child = StorageChild(name: "made up", path: "/nowhere/made up", bytes: 5e9)
+        return StorageScanResult(complete: complete, bytes: ["caches": 5e9], children: ["caches": [child]])
+    }
+    func clear(_ id: String, children: [StorageChild], update: @escaping @Sendable (_ path: String, _ freed: Double) -> Void) async -> Double { 0 }
+    func remove(_ item: StorageChild, permanently: Bool, progress: @escaping @Sendable (Double) -> Void) async -> RemovalFailure? { nil }
 }
 
 /// Watches one scan's updates for the self-test.
@@ -148,9 +257,12 @@ private final class ScanLog: @unchecked Sendable {
     private let lock = NSLock()
     private var latest: [String: StorageScanUpdate] = [:]
     private(set) var falls = 0
+    private var updates = 0
+    var count: Int { lock.withLock { updates } }
     var furthest: Double { lock.withLock { latest.values.map(\.fraction).max() ?? 0 } }
     func add(_ update: StorageScanUpdate) {
         lock.withLock {
+            updates += 1
             if let before = latest[update.id], update.bytes < before.bytes || update.fraction < before.fraction { falls += 1 }
             latest[update.id] = update
         }

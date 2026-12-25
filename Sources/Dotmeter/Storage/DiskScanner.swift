@@ -38,6 +38,8 @@ enum DirectoryWalker {
     }
 
     struct Stats {
+        /// Every folder was gone through to its end. False until then, so that one that was forgotten shows.
+        var complete = false
         var bytes: Int64 = 0
         var files = 0
         var denied = false
@@ -55,30 +57,32 @@ enum DirectoryWalker {
 
     /// Measures one folder on the calling thread.
     static func walk(_ root: String, cancelled: () -> Bool, tick: @escaping (_ bytes: Int64, _ path: String) -> Void) -> Stats {
-        let pool = WalkPool([[root]], walkers: 1) { _, bytes, path, _ in tick(bytes, path) }
-        pool.work(cancelled: cancelled)
+        let pool = WalkPool([[root]], sharing: 1) { _, bytes, path, _ in tick(bytes, path) }
+        pool.work(as: 0, cancelled: cancelled)
         return pool.results()[0][0]
     }
 
-    /// Goes through a piece, except for the folders in it that are left to `pool`. False when told to stop.
+    /// Goes through a piece, except for the folders in it that are left to `pool`. It is `complete` unless told to stop.
     /// `counter` goes on from one piece to the next, so that many small ones do not go by in silence.
-    static func walk(_ piece: WalkPool.Piece, in pool: WalkPool, counter: inout Int, cancelled: () -> Bool) -> Bool {
+    static func walk(_ piece: WalkPool.Piece, in pool: WalkPool, counter: inout Int, cancelled: () -> Bool) {
         var stats = Stats()
         defer { piece.stats = stats }
-        guard let cRoot = strdup(piece.path) else { return true }
+        guard let cRoot = strdup(piece.path) else { return }
         defer { free(cRoot) }
         var argv: [UnsafeMutablePointer<CChar>?] = [cRoot, nil]
         guard let stream = fts_open(&argv, FTS_PHYSICAL | FTS_NOCHDIR | FTS_XDEV, nil) else {
-            if piece.level <= 1 { stats.denied = true }
-            return true
+            // A root that cannot be opened is shown as one. A folder left by another walker would only be missing.
+            stats.denied = true
+            stats.complete = piece.level == 0
+            return
         }
+        stats.complete = true
         defer { fts_close(stream) }
 
         let nameOffset = MemoryLayout<FTSENT>.offset(of: \FTSENT.fts_name) ?? 0
         var childName: String?
         var childBytes: Int64 = 0
         var device = piece.device
-        var finished = true
         // What the running total has been told of.
         var toldBytes: Int64 = 0
         var toldShared = 0
@@ -178,7 +182,7 @@ enum DirectoryWalker {
             counter += 1
             if counter & 0xFF == 0 {
                 if cancelled() {
-                    finished = false
+                    stats.complete = false
                     break
                 }
                 tell()
@@ -186,7 +190,6 @@ enum DirectoryWalker {
         }
         tell()
         flushChild()
-        return finished
     }
 
     /// Settles who counts each shared file: the first folder to claim it gets the whole file, later ones only
@@ -269,13 +272,13 @@ struct DiskStorageBackend: StorageBackend {
     }
 
     /// The scan itself, over any folders.
-    static func measure(_ roots: [String: [String]], update: @escaping @Sendable (StorageScanUpdate) -> Void) async -> StorageScanResult {
+    static func measure(_ roots: [String: [String]], sharing: Int = WalkPool.usualSharing, update: @escaping @Sendable (StorageScanUpdate) -> Void) async -> StorageScanResult {
         let ids = priority.filter { roots[$0] != nil }
-        let pool = WalkPool(ids.map { roots[$0] ?? [] }) { group, bytes, path, fraction in
+        let pool = WalkPool(ids.map { roots[$0] ?? [] }, sharing: sharing) { group, bytes, path, fraction in
             update(StorageScanUpdate(id: ids[group], bytes: Double(bytes), path: abbreviate(path), fraction: fraction))
         }
         await withTaskGroup(of: Void.self) { group in
-            for _ in 0..<pool.walkers { group.addTask { pool.work { Task.isCancelled } } }
+            for walker in 0..<pool.walkers { group.addTask { pool.work(as: walker) { Task.isCancelled } } }
         }
         let walked = Dictionary(uniqueKeysWithValues: zip(ids, pool.results()))
 
@@ -285,6 +288,7 @@ struct DiskStorageBackend: StorageBackend {
         let deduper = ScanDeduper()
         for id in priority {
             guard var stats = walked[id], let paths = roots[id] else { continue }
+            if stats.contains(where: { !$0.complete }) { result.complete = false }
             for i in stats.indices { DirectoryWalker.resolve(&stats[i], with: deduper) }
             let bytes = stats.reduce(Int64(0)) { $0 + $1.bytes }
             if stats.contains(where: \.denied), id != libraryID { result.denied = true }

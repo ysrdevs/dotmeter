@@ -1,15 +1,16 @@
 import Foundation
 
-/// Measures many folders with a few threads. One thread for each category left a Scan waiting for the largest
-/// category, and a thread mostly waits for the drive.
+/// Measures the folders of several groups at once, one walker for each group. That alone would leave a Scan waiting
+/// for the largest category, so the last few walkers share what is left.
 ///
-/// A walker takes a folder from the queue and goes through it as one walker would. When the queue runs low, it
-/// leaves the next folder it meets to the queue instead of going in. What depends on the order (which name of a
-/// shared file comes first, the first of two largest files) is put back afterwards in the order one walker would have
-/// met it, so the result does not depend on who walked what.
+/// Each walker goes through its own group's roots one after the other. When it is done it goes home, until only
+/// `sharing` are left. Those stay, and whoever is still walking leaves the next folder it meets to them instead of
+/// going in. What depends on the order (which name of a shared file comes first, the first of two largest files) is
+/// put back afterwards in the order one walker would have met it, so the result does not depend on who walked what.
 final class WalkPool: @unchecked Sendable {
-    /// Eight were no faster, and cost two to three times the processor time.
-    static let usualWalkers = 4
+    /// How many share what is left: four, or fewer where the Mac has fewer cores. Eight were no faster than four, and
+    /// cost two to three times the processor time.
+    static let usualSharing = min(4, ProcessInfo.processInfo.activeProcessorCount)
 
     /// Something to walk: a root, or a folder found below one that was left to whoever is free.
     final class Piece {
@@ -67,7 +68,9 @@ final class WalkPool: @unchecked Sendable {
 
     typealias Update = (_ group: Int, _ bytes: Int64, _ path: String, _ fraction: Double) -> Void
 
+    /// How many walkers to start, each with its own number from 0.
     let walkers: Int
+    private let sharing: Int
     private let backlog: Int
     private let update: Update
     private let tops: [[Piece]]
@@ -77,13 +80,17 @@ final class WalkPool: @unchecked Sendable {
     private let condition = NSCondition()
     private var queue: [Piece]
     private var busy = 0
+    /// Walkers that have not gone home, those that have yet to start among them.
+    private var present: Int
     private var stopped = false
 
     /// `groups` are the roots, one list for each running total. `backlog` is how many folders are kept waiting for a
     /// walker that runs out of work.
-    init(_ groups: [[String]], walkers: Int = usualWalkers, backlog: Int = usualWalkers, update: @escaping Update) {
-        self.walkers = walkers
-        self.backlog = walkers > 1 ? backlog : 0
+    init(_ groups: [[String]], sharing: Int = usualSharing, backlog: Int = 4, update: @escaping Update) {
+        walkers = max(sharing, groups.count)
+        present = walkers
+        self.sharing = sharing
+        self.backlog = sharing > 1 ? backlog : 0
         self.update = update
         let tops = groups.enumerated().map { index, paths in
             let group = Group(index: index)
@@ -91,28 +98,33 @@ final class WalkPool: @unchecked Sendable {
         }
         self.tops = tops
         rootCount = max(1, tops.reduce(0) { $0 + $1.count })
-        // The first root of every group, then the second of each, so that all the figures start moving early.
-        queue = (0..<(tops.map(\.count).max() ?? 0)).flatMap { turn in tops.compactMap { turn < $0.count ? $0[turn] : nil } }
+        queue = tops.flatMap { $0 }
     }
 
-    /// What each root came to, in the order they were given. Call when every walker is back.
+    /// What each root came to, in the order they were given. Call when every walker is back. A root of which any part
+    /// was not walked to its end is not `complete`.
     func results() -> [[DirectoryWalker.Stats]] { tops.map { $0.map(Self.joined) } }
 
-    /// One walker's work. Returns when there is nothing left to walk, or soon after `cancelled` says so.
-    func work(cancelled: () -> Bool) {
+    /// One walker's work. Returns when it is not needed any more, or soon after `cancelled` says so.
+    func work(as walker: Int, cancelled: () -> Bool) {
         var counter = 0
-        while let piece = next() {
-            let finished = DirectoryWalker.walk(piece, in: self, counter: &counter, cancelled: cancelled)
-            close(piece, stop: !finished)
+        while let piece = next(for: walker) {
+            if !cancelled() { DirectoryWalker.walk(piece, in: self, counter: &counter, cancelled: cancelled) }
+            close(piece)
         }
     }
 
-    private func next() -> Piece? {
+    private func next(for walker: Int) -> Piece? {
         condition.lock(); defer { condition.unlock() }
         while !stopped {
+            let own = queue.firstIndex { $0.root.group.index == walker }
+            if own == nil, present > sharing {
+                present -= 1
+                return nil
+            }
             if !queue.isEmpty {
                 busy += 1
-                return queue.removeFirst()
+                return queue.remove(at: own ?? 0)
             }
             // Whoever is still walking may yet leave something.
             if busy == 0 { return nil }
@@ -121,13 +133,14 @@ final class WalkPool: @unchecked Sendable {
         return nil
     }
 
-    private func close(_ piece: Piece, stop: Bool) {
+    private func close(_ piece: Piece) {
         condition.lock()
         busy -= 1
-        if stop { stopped = true }
+        // Not walked to its end: the scan was called off.
+        if !piece.stats.complete { stopped = true }
         if busy == 0 || stopped { condition.broadcast() }
         piece.root.open -= 1
-        let rootDone = piece.root.open == 0
+        let rootDone = piece.root.open == 0 && !stopped
         condition.unlock()
         if rootDone {
             done.increment()
@@ -137,7 +150,7 @@ final class WalkPool: @unchecked Sendable {
 
     var isLow: Bool {
         condition.lock(); defer { condition.unlock() }
-        return queue.count < backlog
+        return present <= sharing && queue.count < backlog
     }
 
     func leave(_ piece: Piece) {
@@ -189,6 +202,7 @@ final class WalkPool: @unchecked Sendable {
             whole.videos += part.stats.videos
             whole.songs += part.stats.songs
             if part.stats.denied { whole.denied = true }
+            if !part.stats.complete { whole.complete = false }
             whole.children[Int(part.child)].bytes += part.stats.bytes
             join(part, into: &whole)
         }

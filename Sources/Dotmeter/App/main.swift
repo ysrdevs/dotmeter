@@ -106,7 +106,7 @@ if arguments.contains("--bench-draw") {
     exit(0)
 }
 if let index = arguments.firstIndex(of: "--scan-test"), index + 1 < arguments.count {
-    DebugTools.scanTest(arguments[index + 1], walkers: arguments.dropFirst(index + 2).first.flatMap { Int($0) })
+    DebugTools.scanTest(arguments[index + 1], sharing: arguments.dropFirst(index + 2).first.flatMap { Int($0) })
     exit(0)
 }
 if let index = arguments.firstIndex(of: "--remove-test"), index + 2 < arguments.count {

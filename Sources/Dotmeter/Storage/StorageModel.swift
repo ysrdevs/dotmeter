@@ -255,6 +255,16 @@ final class StorageModel {
             let result = await backend.scan { box.push($0.id, $0) }
             pump.cancel()
             guard let self, !Task.isCancelled else { return }
+            guard result.complete else {
+                // People delete by these figures. One that is too small is worse than none.
+                self.bytes = [:]
+                self.children = [:]
+                self.scannedAt = nil
+                self.activityPath = ""
+                self.phase = .unscanned
+                self.notice = "The scan could not be finished, so its figures are not shown. Scan again."
+                return
+            }
             self.bytes.merge(result.bytes) { _, new in new }
             self.details = result.details
             self.children = result.children

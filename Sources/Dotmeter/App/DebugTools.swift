@@ -1169,11 +1169,11 @@ enum DebugTools {
     }
 
     /// `Dotmeter --scan-test <folder> [walkers]`: time a scan of one folder and print what it found.
-    static func scanTest(_ path: String, walkers: Int?) {
+    static func scanTest(_ path: String, sharing: Int?) {
         let start = Date()
         let deduper = ScanDeduper()
-        let pool = WalkPool([[path]], walkers: max(1, walkers ?? WalkPool.usualWalkers)) { _, _, _, _ in }
-        DispatchQueue.concurrentPerform(iterations: pool.walkers) { _ in pool.work { false } }
+        let pool = WalkPool([[path]], sharing: max(1, sharing ?? WalkPool.usualSharing)) { _, _, _, _ in }
+        DispatchQueue.concurrentPerform(iterations: pool.walkers) { pool.work(as: $0) { false } }
         var stats = pool.results()[0][0]
         let sharedFiles = stats.shared.count
         DirectoryWalker.resolve(&stats, with: deduper)
