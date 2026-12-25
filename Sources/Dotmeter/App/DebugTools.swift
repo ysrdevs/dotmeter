@@ -427,6 +427,8 @@ enum DebugTools {
             usbSelfTest()
         case "openai":
             openAISelfTest()
+        case "answers":
+            await answersSelfTest()
         case "dashboard":
             dashboardSelfTest()
         case "storage":

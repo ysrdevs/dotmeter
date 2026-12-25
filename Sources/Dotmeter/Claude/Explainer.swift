@@ -57,7 +57,8 @@ final class Explainer {
         }
         tasks[key] = Task { [weak self] in
             do {
-                for try await chunk in client.stream(system: AnalysisPrompt.explainSystem, messages: [ClaudeMessage(role: "user", content: prompt)]) {
+                let pieces = ArrivedPieces(client.stream(system: AnalysisPrompt.explainSystem, messages: [ClaudeMessage(role: "user", content: prompt)]))
+                while let chunk = try await pieces.next() {
                     guard let self, !Task.isCancelled, var entry = self.entries[key] else { return }
                     entry.text += chunk
                     self.entries[key] = entry
