@@ -590,13 +590,16 @@ final class StatusController: NSObject, NSWindowDelegate {
         }
     }
 
-    /// The pointer came over the main window, or left it: see `openMainWindow`.
-    @objc func mouseEntered(with event: NSEvent) {
+    /// The pointer came over the main window, or left it: see `openMainWindow`. The names are spelled out because
+    /// this is no `NSResponder`: Swift would call it `mouseEnteredWith:`, which macOS does not ask for. It asked for
+    /// the real one, the exception that raised cut the delivery of the event short, and what the delivery held on
+    /// to was never let go: a whole window, each time one was closed that the pointer had been over.
+    @objc(mouseEntered:) func mouseEntered(with event: NSEvent) {
         guard event.trackingArea?.userInfo?["window"] as? String == "main" else { return }
         mainWindow?.isMovableByWindowBackground = true
     }
 
-    @objc func mouseExited(with event: NSEvent) {
+    @objc(mouseExited:) func mouseExited(with event: NSEvent) {
         guard event.trackingArea?.userInfo?["window"] as? String == "main", let window = mainWindow else { return }
         // Not while a button is down: a drag that has started carries the pointer with the window.
         if NSEvent.pressedMouseButtons == 0 { window.isMovableByWindowBackground = false }
@@ -853,13 +856,16 @@ final class StatusController: NSObject, NSWindowDelegate {
             if let after = env["DOTMETER_CLOSE_AFTER"].flatMap(Double.init) {
                 try? await Task.sleep(for: .seconds(after))
                 closePanel()
+                // Looked at without keeping it alive: that the app let go of the window does not mean it is gone.
+                let had = mainWindow != nil
+                let gone = { [weak window = mainWindow] in window == nil }
                 mainWindow?.close()
                 print("CLOSED panel and window")
                 // DOTMETER_REOPEN_AFTER=<seconds>: open the window again after that, to check that a window which
                 // was let go comes back on the same area (DOTMETER_REOPEN_CAPTURE=path writes what it shows).
                 if let again = env["DOTMETER_REOPEN_AFTER"].flatMap(Double.init) {
                     try? await Task.sleep(for: .seconds(again))
-                    print("WINDOW \(mainWindow == nil ? "was released" : "was kept")")
+                    print("WINDOW \(!had ? "was never open" : gone() ? "was released" : mainWindow == nil ? "is still there, though the app let go of it" : "was kept")")
                     openMainWindow(nil)
                     try? await Task.sleep(for: .seconds(4))
                     print("REOPENED on \(router.section.rawValue), visible \(mainWindow?.isVisible == true)")

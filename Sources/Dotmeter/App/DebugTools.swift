@@ -451,6 +451,8 @@ enum DebugTools {
             await watchSelfTest(models: models)
         case "health":
             await healthSelfTest(models: models)
+        case "windows":
+            await windowsSelfTest(models: models)
         default:
             print("unknown self-test: \(name)")
         }
