@@ -165,8 +165,8 @@ struct TimelineEvent: Codable, Identifiable, Equatable {
 }
 
 /// The app's memory: a week of minute averages, the events inside it, and speed test results. Kept in
-/// Application Support, written every five minutes and when the app quits: while it runs what is new goes in a
-/// journal beside the file, and the file itself is written once a day and at a quit (see TimelineJournal.swift).
+/// Application Support, written every five minutes and when the app quits: once an hour and at a quit the whole file,
+/// and in between a small one beside it with what is new (see TimelineDisk.swift).
 @MainActor
 @Observable
 final class TimelineStore {
@@ -209,8 +209,8 @@ final class TimelineStore {
         var days: [EnergyDay]?
         /// Absent in files written before 2.2.
         var crashReports: [String: Date]?
-        /// Which writing of the file this is, for the journal beside it to name. Absent in files from before there
-        /// was a journal.
+        /// Which writing of the file this is, for the small file beside it to name. Absent in files from before there
+        /// was one.
         var stamp: String?
     }
 
@@ -243,7 +243,7 @@ final class TimelineStore {
     /// Reads the file. A full one takes tens of milliseconds.
     nonisolated static func read() -> Saved {
         guard !demo else { return Saved() }
-        // Debug: DOTMETER_TIMELINE_PATH keeps test runs out of the real history, the journal included.
+        // Debug: DOTMETER_TIMELINE_PATH keeps test runs out of the real history.
         if let override = ProcessInfo.processInfo.environment["DOTMETER_TIMELINE_PATH"] {
             return Saved(reading: URL(fileURLWithPath: override))
         } else if let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
@@ -281,7 +281,7 @@ final class TimelineStore {
             crashReports = file.crashReports ?? [:]
             dirty = false
         }
-        disk = saved.url.map { TimelineDisk(url: $0, position: saved.position, unreadable: saved.unreadable) }
+        disk = saved.url.map { TimelineDisk(url: $0, unreadable: saved.unreadable) }
     }
 
     // MARK: Recording
@@ -391,13 +391,9 @@ final class TimelineStore {
     /// Events stay in the order they began. Nearly always that is at the end; a crash found in a report from
     /// days ago goes where it belongs.
     func begin(_ event: TimelineEvent) {
-        Self.place(event, in: &events)
+        events.insert(event, at: (events.lastIndex { $0.start <= event.start } ?? -1) + 1)
         if events.count > Self.keepEvents { events.removeFirst(events.count - Self.keepEvents) }
         dirty = true
-    }
-
-    nonisolated static func place(_ event: TimelineEvent, in events: inout [TimelineEvent]) {
-        events.insert(event, at: (events.lastIndex { $0.start <= event.start } ?? -1) + 1)
     }
 
     func update(_ id: UUID, _ change: (inout TimelineEvent) -> Void) {
@@ -425,7 +421,7 @@ final class TimelineStore {
         energyDays = []
         recordingSince = Date()
         dirty = true
-        // Nothing of what was there may stay behind in the journal.
+        // Nothing of what was there may stay behind in the small file.
         save(afresh: true)
     }
 

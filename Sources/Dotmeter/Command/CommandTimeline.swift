@@ -1,6 +1,6 @@
 import Foundation
 
-/// The week the app has recorded, read from its file and the journal beside it and never written. The app owns both
+/// The week the app has recorded, read from its file and the small one beside it and never written. The app owns both
 /// and saves every five minutes and when it quits, so what is read here can be that far behind. Nothing is created,
 /// trimmed or brought up to date: a command asked about the past must leave the past alone.
 struct RecordedWeek {
@@ -28,18 +28,28 @@ struct RecordedWeek {
         var stamp: String?
     }
 
+    private struct Lenient<Value: Decodable>: Decodable {
+        var value: Value?
+        init(from decoder: Decoder) throws { value = try? Value(from: decoder) }
+    }
+
     /// Debug: DOTMETER_TIMELINE_DEMO=1 gives the made-up week the app shows under the same switch.
     static func load(from url: URL? = RecordedWeek.url, demo: Bool = ProcessInfo.processInfo.environment["DOTMETER_TIMELINE_DEMO"] == "1") -> RecordedWeek {
         if demo {
             let made = TimelineDemo.make()
             return RecordedWeek(minutes: made.minutes, events: made.events, recordingSince: made.minutes.first?.date, lastMinute: made.minutes.last?.date, found: true)
         }
-        // The journal first: if the app writes a new file in between, that file holds what the journal did.
-        let journal = url.flatMap { try? Data(contentsOf: TimelineJournal.url(for: $0)) }
-        guard let url, let data = try? Data(contentsOf: url), let file = try? JSONDecoder().decode(File.self, from: data) else { return RecordedWeek() }
-        var minutes = file.minutes ?? [], events = (file.events ?? []).compactMap(\.value)
-        if let journal { _ = TimelineJournal.replay(journal, onto: file.stamp) { $0.apply(to: &minutes, events: &events) } }
-        return RecordedWeek(minutes: minutes, events: events, recordingSince: file.recordingSince, lastMinute: minutes.last?.date, found: true)
+        // The small file first: if the app writes a new whole one in between, that holds what was in it.
+        func read(_ url: URL) -> File? { (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode(File.self, from: $0) } }
+        guard let url else { return RecordedWeek() }
+        let recent = read(TimelineDisk.recent(beside: url))
+        guard let file = read(url) else { return RecordedWeek() }
+        var minutes = file.minutes ?? [], events = file.events ?? []
+        if let recent, let stamp = file.stamp, recent.stamp == stamp {
+            minutes = (minutes + (recent.minutes ?? [])).suffix(TimelineStore.keepMinutes)
+            events = recent.events ?? []
+        }
+        return RecordedWeek(minutes: minutes, events: events.compactMap(\.value), recordingSince: file.recordingSince, lastMinute: minutes.last?.date, found: true)
     }
 
     // MARK: A stretch of it

@@ -1,10 +1,11 @@
 import Foundation
 
 extension DebugTools {
-    /// `--self-test timeline`: a made-up day of every kind of change, saved every five minutes, and what the file and
-    /// its journal hold compared with the store's own arrays. Then the journal cut and damaged at every byte, files that
-    /// do not belong together, an older version in between, a file that cannot be read, the clock and the time zone
-    /// changed, two copies of the app at once. On files of its own. DOTMETER_TEST_SEED=<n> repeats the day of an earlier run.
+    /// `--self-test timeline`: a made-up day of every kind of change, saved every five minutes, and what the whole file
+    /// and the small one beside it hold compared with the store's own arrays after every save. Then ten days with quits
+    /// and crashes, the small file cut and damaged at every byte, files that do not belong together, an older version in
+    /// between, files that cannot be read or written, the clock and the time zone changed, two copies of the app at once.
+    /// On files of its own. DOTMETER_TEST_SEED=<n> repeats an earlier run.
     @MainActor
     static func timelineSelfTest(models: AppModels) async {
         var checks = 0, failed = 0
@@ -34,17 +35,18 @@ extension DebugTools {
         // MARK: What the test does to a store, and reads back
 
         func open(_ url: URL) -> TimelineStore { TimelineStore(TimelineStore.Saved(reading: url)) }
-        func journal(_ url: URL) -> Data? { try? Data(contentsOf: TimelineJournal.url(for: url)) }
+        func small(_ url: URL) -> URL { TimelineDisk.recent(beside: url) }
+        func bytes(_ url: URL) -> Data? { try? Data(contentsOf: url) }
         func read(_ url: URL) -> TimelineStore.File? {
             var file = TimelineStore.Saved(reading: url).file
             file?.stamp = nil
             return file
         }
-        func stamp(_ url: URL) -> String? { TimelineStore.Saved(reading: url).file?.stamp }
+        func alone(_ data: Data?) -> TimelineStore.File? { data.flatMap { try? JSONDecoder().decode(TimelineStore.File.self, from: $0) } }
         func put(_ file: TimelineStore.File, _ url: URL) { try? JSONEncoder().encode(file).write(to: url) }
         /// A save as it is made while the app runs. `saveNow` is the one at a quit.
         func save(_ store: TimelineStore) { store.save(); store.waitForDisk() }
-        func names() -> [String] { ((try? manager.contentsOfDirectory(atPath: root.path)) ?? []).sorted() }
+        func names(_ start: String = "") -> [String] { ((try? manager.contentsOfDirectory(atPath: root.path)) ?? []).filter { $0.hasPrefix(start) }.sorted() }
 
         var clock = now
         func minute(_ store: TimelineStore) {
@@ -78,237 +80,37 @@ extension DebugTools {
             if random(24) == 0 { store.noteCrashReports(["report \(random(100_000))": clock, "old": now.addingTimeInterval(-20 * 86_400)], now: clock); did("crash reports") }
         }
 
-        // MARK: A day, every line of it
+        // MARK: A day, every save of it
 
-        // Starting from a small file, so that every cut can be compared with everything the store then held.
+        // Starting from a small file, so that everything the store held at every save can be kept.
         let day = root.appendingPathComponent("day.json")
         let made = TimelineDemo.make()
         clock = now.addingTimeInterval(-86_400)
         put(TimelineStore.File(recordingSince: now.addingTimeInterval(-90 * 86_400), minutes: Array(made.minutes.filter { $0.date < clock }.suffix(300)), events: Array(made.events.prefix(6)), speedTests: made.speedTests, days: [EnergyDay(day: "2025-01-01", wattHours: 1.1, minutes: 7)], crashReports: nil), day)
         let store = open(day)
         // A minute is only added, and there is only something to save, once the next has begun.
-        for _ in 0..<2 { minute(store) }
-        save(store)
-        let first = stamp(day)
-        check("the first save after an older version is a whole file with a stamp, and no journal", first != nil && journal(day) == nil)
-        // What the store held at each save: the whole file, then one more for every line.
-        var held = [store.file]
-        for _ in 1...288 {
+        minute(store)
+        // What the store held after each save, and what the two files were.
+        var held: [TimelineStore.File] = [], files: [(whole: Data?, small: Data?)] = [(bytes(day), nil)]
+        var unlike = 0, both = 0, wholes: [Int] = []
+        for index in 0..<288 {
             for _ in 0..<5 { minute(store) }
             change(store)
             save(store)
             held.append(store.file)
+            files.append((bytes(day), bytes(small(day))))
+            let was = files[index], now = files[index + 1]
+            if now.whole != was.whole { wholes.append(index) }
+            if (now.whole != was.whole) == (now.small != was.small) { both += 1 }
+            let week = RecordedWeek.load(from: day, demo: false)
+            if read(day) != store.file || week.minutes != store.minutes || week.events != store.events || week.recordingSince != store.recordingSince { unlike += 1 }
         }
         print("tried: " + tried.sorted { $0.key < $1.key }.map { "\($0.value) \($0.key)" }.joined(separator: ", "))
         check("every kind of change came up", tried.count == 6)
-        let lines = journal(day) ?? Data()
-        func ends(_ data: Data) -> [Int] { data.indices.filter { data[$0] == 0x0A }.map { $0 + 1 } }
-        let marks = ends(lines)
-        check("a day is one whole file and a line for each save", stamp(day) == first && marks.count == 288, "\(marks.count) lines, \(lines.count) bytes")
-        check("read back, it is what the store holds, to the last figure", read(day) == held.last, "\(store.minutes.count) minutes, \(store.events.count) events, \(store.energyDays.count) days")
-        let week = RecordedWeek.load(from: day, demo: false)
-        check("the command reads the same", week.minutes == store.minutes && week.events == store.events && week.recordingSince == store.recordingSince)
-
-        func whole(_ url: URL) -> TimelineStore.File? { (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode(TimelineStore.File.self, from: $0) } }
-        guard let start = whole(day) else { print("no file"); return }
-        func replayed(_ start: TimelineStore.File, _ data: Data) -> (file: TimelineStore.File, last: Int?) {
-            var file = start
-            let last = TimelineJournal.replay(data, onto: start.stamp) { file.take($0) }
-            file.stamp = nil
-            return (file, last)
-        }
-        /// Whether a timeline is what was held in the end, but for what these lines alone can have told.
-        func isAll(_ got: TimelineStore.File, of held: [TimelineStore.File], without lost: Set<Int>) -> Bool {
-            guard let end = held.last else { return false }
-            var minutes = held[0].minutes, days = Set<String>(), events = Set<UUID>(), speed = false, crashes = false
-            for line in 1..<held.count {
-                let was = held[line - 1], now = held[line]
-                guard lost.contains(line) else { minutes += now.minutes[was.minutes.count...]; continue }
-                for day in now.days ?? [] where was.days?.contains(day) != true { days.insert(day.day) }
-                for event in now.events where !was.events.contains(event) { events.insert(event.id) }
-                for event in was.events where !now.events.contains(where: { $0.id == event.id }) { events.insert(event.id) }
-                if now.speedTests != was.speedTests { speed = true }
-                if now.crashReports != was.crashReports { crashes = true }
-            }
-            return got.minutes == minutes && got.recordingSince == end.recordingSince
-                && (got.days ?? []).filter { !days.contains($0.day) } == (end.days ?? []).filter { !days.contains($0.day) }
-                && got.events.filter { !events.contains($0.id) } == end.events.filter { !events.contains($0.id) }
-                && (speed || got.speedTests == end.speedTests) && (crashes || got.crashReports == end.crashReports)
-        }
-        /// The lines a change to the byte at this place spoils: its own, and the next if it held the two apart.
-        func spoiled(_ place: Int, _ marks: [Int]) -> Set<Int> {
-            let line = marks.filter { $0 <= place }.count + 1
-            return marks.contains(place + 1) && line < marks.count ? [line, line + 1] : [line]
-        }
-
-        var wrong = 0
-        for (index, end) in ([0] + marks).enumerated() {
-            let got = replayed(start, lines.prefix(end))
-            if got.last != index || got.file != held[index] { wrong += 1 }
-        }
-        check("cut at any line's end it is what was held at that save, and can be added to", wrong == 0, "\(marks.count + 1) places, \(wrong) wrong")
-        wrong = 0
-        for _ in 0..<400 {
-            var bad = lines
-            let place = random(bad.count)
-            bad[place] ^= UInt8(1 + random(255))
-            let got = replayed(start, bad)
-            if got.last != nil || !isAll(got.file, of: held, without: spoiled(place, marks)) { wrong += 1 }
-        }
-        check("a damaged byte costs its own line and nothing after it", wrong == 0, "400 places, \(wrong) wrong")
-        wrong = 0
-        for _ in 0..<40 {
-            // A block of the drive that never arrived reads as zeros.
-            var bad = lines
-            let from = random(bad.count / 4096) * 4096
-            bad.replaceSubrange(from..<(from + 4096), with: Data(count: 4096))
-            let lost = Set((from..<(from + 4096)).flatMap { spoiled($0, marks) })
-            let got = replayed(start, bad)
-            if got.last != nil || !isAll(got.file, of: held, without: lost) { wrong += 1 }
-        }
-        check("a block that never reached the drive costs the lines in it", wrong == 0, "40 blocks, \(wrong) wrong")
-        var gap = lines
-        gap.removeSubrange(marks[98]..<marks[99])
-        let without = replayed(start, gap)
-        check("a line that is missing altogether is noticed, and the rest kept", without.last == nil && isAll(without.file, of: held, without: [100]))
-        let twice = replayed(start, lines + lines.suffix(from: marks[marks.count - 2]))
-        check("a line out of turn, from another copy of the app, is not taken", twice.last == nil && twice.file == held.last)
-
-        // The same on a journal short enough to try every byte of, and the whole file with it.
-        let short = root.appendingPathComponent("short.json")
-        clock = now.addingTimeInterval(-7200)
-        put(TimelineStore.File(recordingSince: clock, minutes: [], events: Array(made.events.prefix(2)), speedTests: [], days: [], crashReports: nil), short)
-        let little = open(short)
-        for _ in 0..<2 { minute(little) }
-        save(little)
-        var littleHeld = [little.file]
-        for step in 0..<8 {
-            minute(little)
-            if step % 2 == 0 { change(little) }
-            save(little)
-            littleHeld.append(little.file)
-        }
-        let few = journal(short) ?? Data(), fewMarks = ends(few)
-        guard let littleStart = whole(short) else { print("no file"); return }
-        wrong = 0
-        for length in 0...few.count {
-            let got = replayed(littleStart, few.prefix(length))
-            // Without only its last byte, the end of the line, a line is still whole.
-            let complete = fewMarks.filter { $0 <= length + 1 }.count, clean = length == 0 || fewMarks.contains(length)
-            if got.last != (clean ? complete : nil) || got.file != littleHeld[complete] { wrong += 1 }
-        }
-        check("cut at every length there is, a journal gives the lines before the cut", fewMarks.count == 8 && wrong == 0, "\(few.count + 1) lengths, \(wrong) wrong")
-        wrong = 0
-        for place in few.indices {
-            var bad = few
-            bad[place] ^= UInt8(1 + random(255))
-            let got = replayed(littleStart, bad)
-            if got.last != nil || !isAll(got.file, of: littleHeld, without: spoiled(place, fewMarks)) { wrong += 1 }
-        }
-        check("damaged at every byte there is, it gives every other line", wrong == 0, "\(few.count) places, \(wrong) wrong")
-        let all = (try? Data(contentsOf: short)) ?? Data()
-        wrong = (0..<all.count).filter { (try? JSONDecoder().decode(TimelineStore.File.self, from: all.prefix($0))) != nil }.count
-        check("a whole file cut at any length is never taken for a whole one", !all.isEmpty && wrong == 0, "\(all.count) lengths, \(wrong) wrong")
-
-        // MARK: Going on after a stop
-
-        func adopt(_ name: String, journal bytes: Data?) -> URL {
-            let url = root.appendingPathComponent(name)
-            try? manager.removeItem(at: TimelineJournal.url(for: url))
-            try? Data(contentsOf: day).write(to: url)
-            try? bytes?.write(to: TimelineJournal.url(for: url))
-            return url
-        }
-        let going = adopt("going.json", journal: lines)
-        var next = open(going)
-        let shape = try? Data(contentsOf: going)
-        for _ in 0..<2 { minute(next) }
-        change(next)
-        save(next)
-        check("the next launch adds to the same journal", (try? Data(contentsOf: going)) == shape && (journal(going)?.count ?? 0) > lines.count && read(going) == next.file, "\((journal(going)?.count ?? 0) - lines.count) bytes")
-        minute(next)
-        next.saveNow()
-        check("a quit leaves everything in the whole file, and no journal", stamp(going) != first && journal(going) == nil && read(going) == next.file)
-        var spoilt = lines
-        spoilt[marks[200] + 40] ^= 1
-        for (name, bytes, lost) in [("torn.json", Data(lines.prefix(marks[200] - 9)), 201), ("spoilt.json", spoilt, 202)] {
-            let url = adopt(name, journal: bytes)
-            next = open(url)
-            let kept = next.minutes
-            for _ in 0..<2 { minute(next) }
-            save(next)
-            check("after a line \(name == "torn.json" ? "cut short" : "damaged") the whole file is written, with all that could be read", stamp(url) != first && journal(url) == nil && read(url) == next.file && Array(next.minutes.prefix(kept.count)) == kept && kept.count == (name == "torn.json" ? held[lost - 1].minutes.count : store.minutes.count - 5), "\(kept.count) of \(store.minutes.count) minutes")
-        }
-        // Minutes that have grown older than a week since the file was written, one of them out of its place.
-        let aged = root.appendingPathComponent("aged.json"), t = Int(Date().timeIntervalSince1970 / 60)
-        var past = start
-        past.minutes = [TimelineStore.keepMinutes + 9, 70, TimelineStore.keepMinutes + 8, 50].map { var minute = start.minutes[0]; minute.t = t - $0; return minute }
-        put(past, aged)
-        next = open(aged)
-        for _ in 0..<2 { minute(next) }
-        save(next)
-        check("minutes that are too old are left where they are and not read again", next.minutes.count == 3 && stamp(aged) == first && open(aged).minutes == next.minutes)
-        // The file's own date: a day ago, and tomorrow, as after a clock was set back.
-        for (name, off) in [("old.json", -90_000.0), ("ahead.json", 90_000.0)] {
-            let url = adopt(name, journal: lines)
-            try? manager.setAttributes([.modificationDate: now.addingTimeInterval(off)], ofItemAtPath: url.path)
-            next = open(url)
-            for _ in 0..<2 { minute(next) }
-            save(next)
-            check("a file from \(off < 0 ? "a day ago" : "after now") is written anew", stamp(url) != first && journal(url) == nil && read(url) == next.file)
-        }
-
-        // Across midnight, the clock set back and forward, the end of daylight saving, another time zone.
-        let clocks = root.appendingPathComponent("clocks.json"), zone = NSTimeZone.default
-        NSTimeZone.default = TimeZone(identifier: "America/New_York") ?? zone
-        clock = Calendar.current.startOfDay(for: now).addingTimeInterval(-600)
-        next = open(clocks)
-        for _ in 0..<2 { minute(next) }
-        save(next)
-        let set = stamp(clocks)
-        wrong = 0
-        for step in 1...60 {
-            switch step {
-            case 10: clock = clock.addingTimeInterval(-86_400)
-            case 20: clock = clock.addingTimeInterval(-3 * 3600)
-            case 30: clock = clock.addingTimeInterval(3 * 86_400)
-            // Ten to one in the morning, daylight time; the hour from one to two then comes twice.
-            case 40: clock = Date(timeIntervalSince1970: 1_793_508_600)
-            case 50: NSTimeZone.default = TimeZone(identifier: "Pacific/Auckland") ?? zone
-            default: break
-            }
-            for _ in 0..<3 { minute(next) }
-            change(next)
-            save(next)
-            if read(clocks) != next.file { wrong += 1 }
-        }
-        NSTimeZone.default = zone
-        check("midnight, a clock set back or forward, the end of daylight saving and another time zone all read back as held", wrong == 0 && stamp(clocks) == set, "60 saves, \(next.energyDays.count) days, \(wrong) wrong")
-
-        // MARK: Files that do not belong together
-
-        // The two writes of a new whole file are its name and the end of the old journal. Whichever is all that reached
-        // the drive, nothing is missing. (The old file with no journal is the one thing the order rules out.)
-        let settled = adopt("settled.json", journal: lines)
-        next = open(settled)
-        next.saveNow()
-        minute(next)
-        next.saveNow()
-        let newer = try? Data(contentsOf: settled)
-        check("neither write made, the old file and its journal give everything", read(adopt("neither.json", journal: lines)) == held.last)
-        check("both made, the new file does", read(settled) == next.file && journal(settled) == nil)
-        let stale = adopt("stale.json", journal: lines)
-        try? newer?.write(to: stale)
-        check("a new file beside the journal of the one before is read alone", read(stale) == next.file)
-        next = open(stale)
-        for _ in 0..<2 { minute(next) }
-        save(next)
-        check("and the next save clears that journal away", journal(stale) == nil && read(stale) == next.file)
-        let strange = adopt("strange.json", journal: lines)
-        var other = start
-        other.stamp = UUID().uuidString
-        put(other, strange)
-        check("an old file beside the journal of another is read alone", read(strange) == held[0])
+        check("after every save the files read back as what the store holds, to the last figure, for the app and for the command", unlike == 0, "\(held.count) saves, \(unlike) unlike, \(store.minutes.count) minutes, \(store.events.count) events, \(store.energyDays.count) days")
+        check("the whole file is written by the first save and by every twelfth after it", wholes == Array(stride(from: 0, to: 288, by: 12)), "\(wholes.count) times")
+        // Each file is replaced in one step, so with one of them a save there is no state in between for a crash to leave.
+        check("no save touches both files", both == 0, "\(both) did")
 
         // What 2.2.2 looks for in the file.
         struct Earlier: Codable, Equatable {
@@ -319,106 +121,226 @@ extension DebugTools {
             var days: [EnergyDay]?
             var crashReports: [String: Date]?
         }
-        func earlier(_ url: URL) -> Earlier? { (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode(Earlier.self, from: $0) } }
+        func earlier(_ data: Data?) -> Earlier? { data.flatMap { try? JSONDecoder().decode(Earlier.self, from: $0) } }
         func asEarlier(_ file: TimelineStore.File) -> Earlier { Earlier(recordingSince: file.recordingSince, minutes: file.minutes, events: file.events, speedTests: file.speedTests, days: file.days, crashReports: file.crashReports) }
-        let left = adopt("left.json", journal: lines)
-        check("after a crash an older version reads all but the journal", earlier(left) == asEarlier(held[0]))
-        next = open(left)
-        minute(next)
-        next.saveNow()
-        check("after a quit it reads everything", earlier(left) == asEarlier(next.file) && next.minutes.count == store.minutes.count + 1)
 
-        // An older version knows nothing of the journal: it reads the file, records on, and writes it whole.
-        let back = adopt("earlier.json", journal: lines)
+        func adopt(_ name: String, _ files: (whole: Data?, small: Data?)) -> URL {
+            let url = root.appendingPathComponent(name)
+            for (data, url) in [(files.whole, url), (files.small, small(url))] {
+                try? manager.removeItem(at: url)
+                try? data?.write(to: url)
+            }
+            return url
+        }
+        // The app stopped short after any save of the day, then started again, or an older version started instead.
+        var wrong = 0, short = 0, most = 0
+        for index in held.indices {
+            let url = adopt("stopped.json", files[index + 1]), old = earlier(bytes(url))
+            if old != asEarlier(held[index / 12 * 12]) { short += 1 }
+            most = max(most, held[index].minutes.count - (old?.minutes.count ?? 0))
+            let next = open(url)
+            if next.minutes != held[index].minutes || next.energyDays != held[index].days || next.events.map(\.id) != held[index].events.map(\.id) { wrong += 1 }
+            guard index % 8 == 0 else { continue }
+            minute(next)
+            save(next)
+            minute(next)
+            save(next)
+            if alone(bytes(url))?.minutes.count != next.minutes.count || read(url) != next.file { wrong += 1 }
+        }
+        check("stopped after any save, the next launch has all of it, and writes the whole file first", wrong == 0, "\(held.count) stops, \(wrong) wrong")
+        check("an older version then has everything but the last hour at most", short == 0 && most == 55, "at most \(most) minutes short")
+
+        // MARK: Ten days with quits and crashes, the clock and the time zone changed
+
+        let clocks = root.appendingPathComponent("clocks.json"), zone = NSTimeZone.default
+        NSTimeZone.default = TimeZone(identifier: "America/New_York") ?? zone
+        clock = Calendar.current.startOfDay(for: now).addingTimeInterval(-600)
+        var next = open(clocks)
+        minute(next)
+        wrong = 0
+        var ends = 0
+        for step in 1...2880 {
+            switch step {
+            case 100: clock = clock.addingTimeInterval(-86_400)
+            case 300, 1500: clock = clock.addingTimeInterval(-3 * 3600)
+            case 700: clock = clock.addingTimeInterval(3 * 86_400)
+            // Ten to one in the morning, daylight time; the hour from one to two then comes twice.
+            case 1000: clock = Date(timeIntervalSince1970: 1_793_508_600)
+            case 2000: NSTimeZone.default = TimeZone(identifier: "Pacific/Auckland") ?? zone
+            default: break
+            }
+            for _ in 0..<(random(30) == 0 ? 90 : 5) { minute(next) }
+            change(next)
+            save(next)
+            let last = next.file
+            if step % 25 == 0, read(clocks) != last { wrong += 1 }
+            guard random(60) == 0 else { continue }
+            // A quit keeps what came since the last save; a crash does not.
+            ends += 1
+            for _ in 0..<random(4) { minute(next) }
+            let quit = random(2) == 0
+            if quit { next.saveNow() }
+            let kept = quit ? next.file : last
+            if read(clocks) != kept || (quit && earlier(bytes(clocks)) != asEarlier(kept)) { wrong += 1 }
+            next = open(clocks)
+            // The store lets go of what is older than a week by the Mac's own clock, which this one has long left behind.
+            if next.energyDays != kept.days || next.minutes != kept.minutes.filter({ $0.t >= Int(Date().timeIntervalSince1970 / 60) - TimelineStore.keepMinutes }) { wrong += 1 }
+        }
+        NSTimeZone.default = zone
+        check("ten days of saves with quits, crashes, midnights, the clock set back and forward, the end of daylight saving and another time zone", wrong == 0 && ends > 20, "\(ends) stops, \(next.energyDays.count) days, \(wrong) wrong")
+
+        // MARK: The small file cut and damaged
+
+        let pair = files[288 - 6], big = held[288 - 7]
+        guard let wholeBytes = pair.whole, let smallBytes = pair.small, let start = alone(wholeBytes) else { print("no files"); return }
+        wrong = 0
+        // Every place of a pair short enough to try them all.
+        var few = start
+        few.minutes = Array(start.minutes.suffix(30))
+        few.events = Array(start.events.suffix(2))
+        few.speedTests = Array(start.speedTests.suffix(1))
+        let fewBytes = (try? JSONEncoder().encode(few)) ?? Data()
+        let little = (try? JSONEncoder().encode(TimelineStore.File(recordingSince: now, minutes: Array(start.minutes.suffix(3)), events: few.events, speedTests: few.speedTests, days: Array((start.days ?? []).suffix(1)), crashReports: ["a": now], stamp: start.stamp))) ?? Data()
+        for length in little.indices where TimelineStore.Saved(reading: adopt("cut.json", (fewBytes, Data(little.prefix(length))))).file != few { wrong += 1 }
+        check("a small file cut at any length is not taken for a whole one, and the rest is all there", little.count > 500 && wrong == 0, "\(little.count) lengths, \(wrong) wrong")
+        wrong = 0
+        var asides = 0
+        for place in little.indices {
+            var bad = little
+            bad[place] ^= UInt8(1 + random(255))
+            let url = adopt("spoilt.json", (fewBytes, bad)), saved = TimelineStore.Saved(reading: url)
+            // A figure may read as another figure, as in any file. What the whole file holds is not touched by it.
+            if saved.file.map({ Array($0.minutes.prefix(few.minutes.count)) }) != few.minutes || saved.file?.days?.prefix((few.days?.count ?? 1) - 1) != few.days?.dropLast() { wrong += 1 }
+            if !saved.unreadable.isEmpty { asides += 1 }
+        }
+        check("damaged at any byte it costs nothing of what the whole file holds", wrong == 0 && asides > little.count / 4, "\(little.count) places, \(wrong) wrong, \(asides) seen to be damaged")
+        wrong = (0..<little.count).filter { alone(little.prefix($0)) != nil }.count
+        check("nor is a whole file cut at any length ever taken for one", wrong == 0, "\(little.count) lengths, \(wrong) wrong")
+
+        // MARK: Files that do not belong together
+
+        check("the two files read back together", read(adopt("together.json", pair)) == big)
+        let stale = adopt("stale.json", (files[288].whole, files[10].small))
+        check("a whole file beside the small one of another is read alone", read(stale) == held[276] && RecordedWeek.load(from: stale, demo: false).minutes == held[276].minutes)
+
+        // An older version knows nothing of the small file: it reads the whole one, records on, and writes that.
         var theirs = start
         theirs.stamp = nil
         theirs.minutes.append(TimelineMinute(t: (theirs.minutes.last?.t ?? 0) + 3, cpu: 0.5, cpuPeak: 0.6, gpu: 0, memory: 0.1, temp: 50, fan: 0, netIn: 1, netOut: 1, power: 9, disk: 0))
+        let back = adopt("earlier.json", (nil, smallBytes))
         put(theirs, back)
-        check("what an older version wrote is read as it is, without the journal it left behind", read(back) == theirs && RecordedWeek.load(from: back, demo: false).minutes == theirs.minutes)
+        check("what an older version wrote is read as it is, without the small file it left behind", read(back) == theirs && RecordedWeek.load(from: back, demo: false).minutes == theirs.minutes)
         next = open(back)
-        minute(next)
+        for _ in 0..<2 { minute(next); save(next) }
+        check("and recorded on from there", read(back) == next.file && Array(next.minutes.prefix(theirs.minutes.count)) == theirs.minutes)
         next.saveNow()
-        check("and recorded on from there", read(back) == next.file && journal(back) == nil && Array(next.minutes.dropLast()) == theirs.minutes.filter { $0.date > Date().addingTimeInterval(-7 * 86_400) })
-
-        // MARK: A file that cannot be read
-
-        let hurt = adopt("hurt.json", journal: lines)
-        var bytes = (try? Data(contentsOf: hurt)) ?? Data()
-        bytes[bytes.count / 2] = 0
-        try? bytes.write(to: hurt)
-        next = open(hurt)
-        check("nothing is moved or written by reading it", next.minutes.isEmpty && (try? Data(contentsOf: hurt)) == bytes && journal(hurt) == lines)
-        minute(next)
-        next.saveNow()
-        let aside = names().first { $0.hasPrefix("hurt.json.unreadable-") && !$0.hasSuffix(".journal") }.map { root.appendingPathComponent($0) }
-        check("a damaged file is moved aside whole, with its journal", aside.flatMap { try? Data(contentsOf: $0) } == bytes && aside.flatMap(journal) == lines)
-        check("and a new one started", read(hurt) == next.file && journal(hurt) == nil && next.minutes.count == 1)
-        for _ in 0..<2 { minute(next) }
+        check("after a quit an older version reads everything", earlier(bytes(back)) == asEarlier(next.file))
+        next.begin(event(clock))
         save(next)
-        check("which is then added to like any other", read(hurt) == next.file && journal(hurt) != nil && names().filter { $0.hasPrefix("hurt.json.unreadable-") }.count == 2)
+        let without = earlier(bytes(back))
+        next.saveNow()
+        check("also when there was nothing new since the last save", without != asEarlier(next.file) && earlier(bytes(back)) == asEarlier(next.file))
+
+        // MARK: Files that cannot be read
+
+        func aside(_ name: String) -> URL? { names(name + ".unreadable-").first { !$0.hasSuffix(".recent") }.map { root.appendingPathComponent($0) } }
+        func mode(_ url: URL) -> Int? { ((try? manager.attributesOfItem(atPath: url.path))?[.posixPermissions] as? NSNumber)?.intValue }
+        var broken = wholeBytes
+        broken[broken.count / 2] = 0
+        let hurt = adopt("hurt.json", (broken, smallBytes))
+        next = open(hurt)
+        check("nothing is moved or written by reading a damaged file", next.minutes.isEmpty && bytes(hurt) == broken && bytes(small(hurt)) == smallBytes)
+        minute(next)
+        next.saveNow()
+        check("it is moved aside as it is, with the small one", aside("hurt.json").flatMap(bytes) == broken && aside("hurt.json").map(small).flatMap(bytes) == smallBytes)
+        check("and a new one started", read(hurt) == next.file && next.minutes.count == 1)
+        for _ in 0..<2 { minute(next); save(next) }
+        check("which is then saved to like any other", read(hurt) == next.file && bytes(small(hurt)) != nil && names("hurt.json.unreadable-").count == 2)
 
         // Files the app may not read. What replaces them must be readable, or the next launch would be no better off.
-        func mode(_ path: String) -> Int? { ((try? manager.attributesOfItem(atPath: path))?[.posixPermissions] as? NSNumber)?.intValue }
-        let barred = adopt("barred.json", journal: lines)
+        let barred = adopt("barred.json", pair)
         chmod(barred.path, 0)
         next = open(barred)
         minute(next)
         next.saveNow()
-        let hidden = names().first { $0.hasPrefix("barred.json.unreadable-") && !$0.hasSuffix(".journal") }.map { root.appendingPathComponent($0) }
-        check("a file it may not read is moved aside, and what is recorded is kept and can be read", next.minutes.count == 1 && read(barred) == next.file && hidden.flatMap { mode($0.path) } == 0)
-        if let hidden { chmod(hidden.path, 0o600) }
-        check("the file moved aside is as it was", hidden.flatMap { try? Data(contentsOf: $0) } == shape && hidden.flatMap(journal) == lines)
-        let shut = adopt("shut.json", journal: lines)
-        chmod(shut.path, 0o600)
-        chmod(TimelineJournal.url(for: shut).path, 0)
-        next = open(shut)
-        for _ in 0..<2 { minute(next) }
-        save(next)
-        check("so is a journal it may not read, and the file keeps its permissions", next.minutes.count == held[0].minutes.count + 1 && read(shut) == next.file && journal(shut) == nil && mode(shut.path) == 0o600 && names().contains { $0.hasPrefix("shut.json.unreadable-") && $0.hasSuffix(".journal") })
-
-        // Whole files that were never finished: only one that is ours, old and nobody's is cleared away.
-        let tidy = adopt("tidy.json", journal: nil)
-        let strays = ["tidy.json.new-99991", "tidy.json.new-99992", "tidy.json.new-99993", "tidy.json.new-notes", "other.json.new-99991"]
-        for name in strays {
-            let file = root.appendingPathComponent(name)
-            try? Data("half".utf8).write(to: file)
-            if name != strays[2] { try? manager.setAttributes([.modificationDate: now.addingTimeInterval(-600)], ofItemAtPath: file.path) }
+        check("a file it may not read is moved aside, and what is recorded is kept and can be read", next.minutes.count == 1 && read(barred) == next.file && aside("barred.json").flatMap(mode) == 0)
+        if let hidden = aside("barred.json") { chmod(hidden.path, 0o600) }
+        check("the file moved aside is as it was", aside("barred.json").flatMap(bytes) == wholeBytes && aside("barred.json").map(small).flatMap(bytes) == smallBytes)
+        for (name, spoil) in [("shut.json", { chmod(small($0).path, 0) }), ("torn.json", { try? smallBytes.prefix(900).write(to: small($0)) })] as [(String, (URL) -> Void)] {
+            let url = adopt(name, pair)
+            chmod(url.path, 0o600)
+            spoil(url)
+            next = open(url)
+            let had = next.minutes
+            for _ in 0..<2 { minute(next); save(next) }
+            check("so is a small file \(name == "shut.json" ? "it may not read" : "that is damaged"), and the whole one goes on, permissions and all", had == start.minutes && read(url) == next.file && mode(url) == 0o600 && names(name + ".unreadable-").count == 1)
         }
-        let busy = Darwin.open(root.appendingPathComponent(strays[1]).path, O_RDONLY)
-        flock(busy, LOCK_EX)
-        next = open(tidy)
-        minute(next)
-        next.saveNow()
-        check("a file left half written is cleared away; one that is locked, new or not ours is not", names().filter(strays.contains) == strays.dropFirst().sorted())
-        close(busy)
-        for name in strays { try? manager.removeItem(at: root.appendingPathComponent(name)) }
 
-        // MARK: Two copies at once, a write that fails, clearing
+        // MARK: Files that cannot be written
 
-        let shared = adopt("shared.json", journal: lines)
-        let one = open(shared), two = open(shared)
-        wrong = 0
-        for step in 0..<40 {
-            let writer = random(2) == 0 ? one : two
-            for _ in 0..<2 { minute(writer) }
-            change(writer)
-            if step % 3 == 0 { writer.saveNow() } else { save(writer) }
-            if read(shared) != writer.file { wrong += 1 }
-        }
-        check("two copies on one file: it always holds what the last to save held, never a mix", wrong == 0, "40 saves, \(wrong) wrong")
-
-        let blocked = adopt("blocked.json", journal: nil)
-        try? manager.createDirectory(at: TimelineJournal.url(for: blocked).appendingPathComponent("in the way"), withIntermediateDirectories: true)
+        let blocked = adopt("blocked.json", (wholeBytes, nil))
         next = open(blocked)
         for _ in 0..<2 { minute(next) }
         save(next)
-        check("with no journal to be had, every save is a whole file", read(blocked) == next.file && stamp(blocked) != first)
+        try? manager.createDirectory(at: small(blocked).appendingPathComponent("in the way"), withIntermediateDirectories: true)
+        wrong = 0
+        for _ in 0..<4 { minute(next); save(next); if alone(bytes(blocked))?.minutes != next.minutes { wrong += 1 } }
+        check("when the small file cannot be written, every save is a whole one", wrong == 0)
+        let fixed = adopt("fixed.json", (wholeBytes, nil))
+        next = open(fixed)
+        for _ in 0..<2 { minute(next) }
+        save(next)
+        let before = bytes(fixed)
+        chflags(fixed.path, UInt32(UF_IMMUTABLE))
+        wrong = 0
+        for _ in 0..<30 { minute(next); save(next); if read(fixed) != next.file { wrong += 1 } }
+        minute(next)
+        next.saveNow()
+        check("when the whole file cannot be, the small one holds everything since, through the quit too", wrong == 0 && bytes(fixed) == before && read(fixed) == next.file)
+        chflags(fixed.path, 0)
+        // After a quit's save the minute under way is a new one, so it takes two for there to be something to save.
+        for _ in 0..<2 { minute(next) }
+        save(next)
+        check("and the whole one is written as soon as it can be", alone(bytes(fixed))?.minutes == next.minutes)
 
-        let cleared = adopt("cleared.json", journal: lines)
+        // Neither can be written, and then the app quits with nothing new since: the quit still has to try again.
+        next.saveNow()
+        try? manager.removeItem(at: small(fixed))
+        try? manager.createDirectory(at: small(fixed).appendingPathComponent("in the way"), withIntermediateDirectories: true)
+        next.begin(event(clock))
+        chflags(fixed.path, UInt32(UF_IMMUTABLE))
+        save(next)
+        chflags(fixed.path, 0)
+        let missed = read(fixed)?.events.count
+        next.saveNow()
+        check("a save that failed is made up for at the quit", missed == next.events.count - 1 && alone(bytes(fixed))?.events == next.events)
+
+        // MARK: Two copies at once, a file taken away, clearing
+
+        let shared = adopt("shared.json", pair)
+        let one = open(shared), two = open(shared)
+        wrong = 0
+        for step in 0..<60 {
+            let writer = random(3) == 0 ? one : two
+            for _ in 0..<2 { minute(writer) }
+            change(writer)
+            if step % 7 == 0 { writer.saveNow() } else { save(writer) }
+            if read(shared) != writer.file { wrong += 1 }
+        }
+        check("two copies on one file: it always holds what the last to save held, never a mix", wrong == 0, "60 saves, \(wrong) wrong")
+        try? manager.removeItem(at: shared)
+        for _ in 0..<2 { minute(one) }
+        save(one)
+        check("a file that was taken away is written again, whole", alone(bytes(shared))?.minutes == one.minutes)
+
+        let cleared = adopt("cleared.json", pair)
         next = open(cleared)
+        for _ in 0..<2 { minute(next); save(next) }
         next.clear()
         next.waitForDisk()
-        check("clearing leaves nothing behind in either file", names().filter { $0.hasPrefix("cleared.json") } == ["cleared.json"] && read(cleared) == next.file && next.file.minutes.isEmpty && next.file.events.isEmpty && next.energyDays.isEmpty)
+        check("clearing leaves nothing behind in either file", names("cleared.json") == ["cleared.json"] && read(cleared) == next.file && next.file.minutes.isEmpty && next.file.events.isEmpty && next.energyDays.isEmpty)
+        for _ in 0..<2 { minute(next); save(next) }
+        check("and nothing of it comes back", read(cleared) == next.file && next.minutes.count == 2)
 
         // MARK: A full week, five years of the ledger and as many events as are kept
 
@@ -427,23 +349,19 @@ extension DebugTools {
         clock = now
         let days = (1..<1826).reversed().map { EnergyDay(day: TimelineStore.dayKey(now.addingTimeInterval(-Double($0) * 86_400)), wattHours: 900 + Double($0) / 3, minutes: 1300) }
         put(TimelineStore.File(recordingSince: now.addingTimeInterval(-1826 * 86_400), minutes: made.minutes, events: (0..<300).map { event(clock.addingTimeInterval(-Double(300 - $0) * 1800)) }, speedTests: made.speedTests, days: days, crashReports: [:]), full)
-        let big = open(full)
+        next = open(full)
+        minute(next)
         wrong = 0
+        most = 0
         for step in 1...288 {
-            for _ in 0..<5 { minute(big) }
-            change(big)
-            save(big)
-            // The file may still hold minutes the store has let go; what the store holds are the last of them.
-            if step % 24 == 0, var got = read(full) {
-                got.minutes = got.minutes.suffix(big.minutes.count)
-                if got != big.file { wrong += 1 }
-            }
+            for _ in 0..<5 { minute(next) }
+            change(next)
+            save(next)
+            most = max(most, bytes(small(full))?.count ?? 0)
+            if step % 13 == 0, read(full) != next.file || RecordedWeek.load(from: full, demo: false).minutes != next.minutes { wrong += 1 }
         }
-        let size = journal(full)?.count ?? 0
-        check("a full file stays right through a day too", wrong == 0 && size > 0, "\(big.minutes.count) minutes, \(big.events.count) events, \(big.energyDays.count) days, \(size) bytes of journal")
-        big.saveNow()
-        check("and through the quit after it", read(full) == big.file && journal(full) == nil && earlier(full) == asEarlier(big.file))
-        check("nothing half written is left lying about", !names().contains { $0.contains(".new-") })
+        next.saveNow()
+        check("a full file stays right through a day too, and the quit after it", wrong == 0 && most > 0 && read(full) == next.file && earlier(bytes(full)) == asEarlier(next.file), "\(next.minutes.count) minutes, \(next.events.count) events, \(next.energyDays.count) days, the small file at most \(most) bytes")
 
         print("timeline: \(checks) checks, \(failed) failed")
     }
