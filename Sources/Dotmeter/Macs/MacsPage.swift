@@ -382,59 +382,117 @@ private struct MacsAddressCard: View {
 // MARK: - The cards
 
 /// This Mac first, then the others, as many to a row as the page has columns.
-private struct MacsGrid: View {
+struct MacsGrid: View {
     var columns: Int
     @Environment(MacsModel.self) private var macs
+    /// The rows that can be seen now, for each column. With many Macs the cards in the others wait.
+    @State private var seen: [Range<Int>] = []
+
+    /// From how many other Macs on. Catching up as a card is scrolled in costs a long frame, and so does every
+    /// reading of a card that does not wait. With fewer Macs than this, waiting makes more of them, not fewer.
+    static let many = 30
+
+    /// How much sooner than the one on its left a card catches up on its way into view, so that a row coming in
+    /// while the page is scrolled is the work of two frames and not of one long one.
+    private static let ahead: CGFloat = 120
 
     var body: some View {
         let peers = macs.peers
         // With nobody found, the place beside this Mac says how to get somebody there.
         let slots = 1 + max(peers.count, 1)
         let gap = PageScaffold<EmptyView>.gap
+        let waits = peers.count >= Self.many
         VStack(alignment: .leading, spacing: gap) {
             ForEach(Array(stride(from: 0, to: slots, by: columns)), id: \.self) { start in
                 HStack(alignment: .top, spacing: gap) {
                     ForEach(Array(start..<min(start + columns, slots)), id: \.self) { slot in
+                        let live = !waits || (seen.count == columns && seen[slot - start].contains(start / columns))
                         if slot == 0 {
-                            ThisMacCard()
+                            ThisMacCard(live: live)
                         } else if peers.isEmpty {
                             MacsLookingCard()
                         } else {
-                            PeerCard(peer: peers[slot - 1]).id(peers[slot - 1].id)
+                            PeerCard(peer: peers[slot - 1], live: live).id(peers[slot - 1].id)
                         }
                     }
                 }
             }
         }
+        .background {
+            if waits {
+                GeometryReader { geo in
+                    let part = geo.bounds(of: .scrollView)
+                    let rows = (0..<columns).map { Self.rows(in: part?.insetBy(dx: 0, dy: -CGFloat($0) * Self.ahead), gap: gap) }
+                    Color.clear.onChange(of: rows, initial: true) {
+                        // A Mac that went quiet out of view is dim as it comes in; it does not fade then.
+                        var plain = Transaction()
+                        plain.disablesAnimations = true
+                        withTransaction(plain) { seen = rows }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The rows a part of the grid touches. They are all one height, so it is arithmetic.
+    static func rows(in part: CGRect?, gap: CGFloat) -> Range<Int> {
+        guard let part else { return 0..<Int.max }
+        let pitch = MacCard.height + gap
+        let first = max(0, Int((part.minY / pitch).rounded(.down)))
+        return first..<max(first, Int((part.maxY / pitch).rounded(.up)))
+    }
+}
+
+/// A card as it was last drawn. A card that waits keeps it and reads nothing, so a new reading does not redraw
+/// it: any redraw lays the whole page out again, which with fifty Macs was over half a core. It reads the newest
+/// figures as it comes into view.
+final class HeldCard {
+    private var card: MacCard?
+
+    @MainActor
+    func card(live: Bool, _ make: () -> MacCard?) -> MacCard? {
+        if live || card == nil { card = make() }
+        return card
     }
 }
 
 private struct ThisMacCard: View {
+    var live: Bool
+    @State private var held = HeldCard()
     @Environment(SystemMonitor.self) private var monitor
     @Environment(MacsModel.self) private var macs
 
     var body: some View {
-        if let s = monitor.snapshot {
-            let recent = monitor.history.suffix(150)
-            MacCard(
-                hello: macs.hello,
-                reading: MacReading(snapshot: s, every: AppSettings.shared.refreshInterval),
-                own: true,
-                peakWatts: recent.compactMap(\.power).max() ?? 0,
-                peakRate: recent.map(\.networkBytesPerSecond).max() ?? 0
-            )
+        if let card = held.card(live: live, card) {
+            card
         } else {
             LoadingCard(width: PX.cardWidth).frame(height: MacCard.height)
         }
+    }
+
+    private func card() -> MacCard? {
+        guard let s = monitor.snapshot else { return nil }
+        let recent = monitor.history.suffix(150)
+        return MacCard(
+            hello: macs.hello,
+            reading: MacReading(snapshot: s, every: AppSettings.shared.refreshInterval),
+            own: true,
+            peakWatts: recent.compactMap(\.power).max() ?? 0,
+            peakRate: recent.map(\.networkBytesPerSecond).max() ?? 0
+        )
     }
 }
 
 /// Reads its own Mac, so a reading from one Mac redraws one card.
 private struct PeerCard: View {
     var peer: MacPeer
+    var live: Bool
+    @State private var held = HeldCard()
 
     var body: some View {
-        MacCard(hello: peer.hello, reading: peer.reading, answering: peer.answering, seen: peer.seen, peakWatts: peer.peakWatts, peakRate: peer.peakRate)
+        held.card(live: live) {
+            MacCard(hello: peer.hello, reading: peer.reading, answering: peer.answering, seen: peer.seen, peakWatts: peer.peakWatts, peakRate: peer.peakRate)
+        }
     }
 }
 
